@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	_ "embed"
 	"errors"
 	"fmt"
 	"os"
@@ -14,9 +13,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
-
-//go:embed migrations/001_create_accounts.sql
-var accountsMigration string
 
 var integrationSchemaSequence atomic.Uint64
 
@@ -312,8 +308,8 @@ func newPostgresIntegrationRepository(t *testing.T) *PostgresAccountRepository {
 	if err := pool.Ping(ctx); err != nil {
 		t.Fatalf("ping schema pool: %v", err)
 	}
-	if _, err := pool.Exec(ctx, accountsMigration); err != nil {
-		t.Fatalf("apply accounts migration: %v", err)
+	if err := RunMigrations(ctx, pool); err != nil {
+		t.Fatalf("apply migrations: %v", err)
 	}
 
 	return NewPostgresAccountRepository(pool)

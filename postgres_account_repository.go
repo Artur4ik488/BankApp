@@ -32,9 +32,9 @@ func (repo *PostgresAccountRepository) CreateAccount(
 ) (Account, error) {
 
 	const query = `
-		INSERT INTO accounts (owner, balance)
-		VALUES ($1, $2)
-		RETURNING id, owner, balance 
+		INSERT INTO accounts (owner, balance, user_id)
+		VALUES ($1, $2, NULLIF($3, 0))
+		RETURNING id, COALESCE(user_id, 0), owner, balance
 	`
 
 	row := repo.pool.QueryRow(
@@ -42,10 +42,12 @@ func (repo *PostgresAccountRepository) CreateAccount(
 		query,
 		account.Owner,
 		account.Balance,
+		account.UserID,
 	)
 
 	if err := row.Scan(
 		&account.ID,
+		&account.UserID,
 		&account.Owner,
 		&account.Balance,
 	); err != nil {
@@ -63,7 +65,7 @@ func (repo *PostgresAccountRepository) GetAccount(
 	var account Account
 
 	const query = `
-		SELECT id, owner, balance
+		SELECT id, COALESCE(user_id, 0), owner, balance
 		FROM accounts
 		WHERE id = $1
 	`
@@ -74,6 +76,7 @@ func (repo *PostgresAccountRepository) GetAccount(
 		id,
 	).Scan(
 		&account.ID,
+		&account.UserID,
 		&account.Owner,
 		&account.Balance,
 	)
@@ -94,7 +97,7 @@ func (repo *PostgresAccountRepository) ListAccounts(
 	ctx context.Context,
 ) ([]Account, error) {
 	const query = `
-		SELECT id, owner, balance
+		SELECT id, COALESCE(user_id, 0), owner, balance
 		FROM accounts
 		ORDER BY id
 	`
@@ -108,7 +111,7 @@ func (repo *PostgresAccountRepository) ListAccounts(
 	accounts := make([]Account, 0)
 	for rows.Next() {
 		var account Account
-		if err := rows.Scan(&account.ID, &account.Owner, &account.Balance); err != nil {
+		if err := rows.Scan(&account.ID, &account.UserID, &account.Owner, &account.Balance); err != nil {
 			return nil, err
 		}
 		accounts = append(accounts, account)
@@ -118,6 +121,52 @@ func (repo *PostgresAccountRepository) ListAccounts(
 		return nil, err
 	}
 	return accounts, nil
+}
+
+func (repo *PostgresAccountRepository) ListAccountsByUser(
+	ctx context.Context,
+	userID int64,
+) ([]Account, error) {
+	const query = `
+		SELECT id, user_id, owner, balance
+		FROM accounts
+		WHERE user_id = $1
+		ORDER BY id
+	`
+	rows, err := repo.pool.Query(ctx, query, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	accounts := make([]Account, 0)
+	for rows.Next() {
+		var account Account
+		if err := rows.Scan(&account.ID, &account.UserID, &account.Owner, &account.Balance); err != nil {
+			return nil, err
+		}
+		accounts = append(accounts, account)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return accounts, nil
+}
+
+func (repo *PostgresAccountRepository) DeleteAccount(ctx context.Context, accountID int) error {
+	result, err := repo.pool.Exec(ctx, `DELETE FROM accounts WHERE id = $1`, accountID)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		return ErrAccountNotFound
+	}
+	return nil
+}
+
+func (repo *PostgresAccountRepository) ClaimUnownedAccounts(ctx context.Context, userID int64) error {
+	_, err := repo.pool.Exec(ctx, `UPDATE accounts SET user_id = $1 WHERE user_id IS NULL`, userID)
+	return err
 }
 
 func (repo *PostgresAccountRepository) Deposit(
@@ -222,13 +271,14 @@ func (repo *PostgresAccountRepository) Transfer(
 func getAccountForUpdate(ctx context.Context, tx pgx.Tx, accountID int) (Account, error) {
 	var account Account
 	const query = `
-		SELECT id, owner, balance
+		SELECT id, COALESCE(user_id, 0), owner, balance
 		FROM accounts
 		WHERE id = $1
 		FOR UPDATE
 	`
 	err := tx.QueryRow(ctx, query, accountID).Scan(
 		&account.ID,
+		&account.UserID,
 		&account.Owner,
 		&account.Balance,
 	)

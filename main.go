@@ -29,8 +29,10 @@ func main() {
 
 func run(ctx context.Context) error {
 	var repo AccountRepository
+	var identities IdentityRepository
 	if os.Getenv("BANKAPP_STORE") == "memory" {
 		repo = NewAccountStore()
+		identities = NewIdentityStore()
 		slog.Info("using in-memory account store")
 	} else {
 		databaseURL, err := databaseURLFromEnvironment()
@@ -44,11 +46,33 @@ func run(ctx context.Context) error {
 		}
 		defer pool.Close()
 
+		if err := RunMigrations(ctx, pool); err != nil {
+			return fmt.Errorf("migrate database: %w", err)
+		}
 		repo = NewPostgresAccountRepository(pool)
+		identities = NewPostgresIdentityRepository(pool)
 		slog.Info("database connection established")
 	}
 
 	service := NewAccountService(repo)
+	auth := NewAuthService(identities)
+	adminUsername := strings.TrimSpace(os.Getenv("ADMIN_USERNAME"))
+	adminPassword := os.Getenv("ADMIN_PASSWORD")
+	if (adminUsername == "") != (adminPassword == "") {
+		return fmt.Errorf("ADMIN_USERNAME and ADMIN_PASSWORD must be set together")
+	}
+	if adminUsername != "" {
+		admin, err := auth.BootstrapAdmin(ctx, adminUsername, adminPassword)
+		if err != nil {
+			return fmt.Errorf("bootstrap admin: %w", err)
+		}
+		if err := service.ClaimUnownedAccounts(ctx, admin.ID); err != nil {
+			return fmt.Errorf("assign legacy accounts to admin: %w", err)
+		}
+		slog.Info("admin account is configured", "username", admin.Username)
+	} else {
+		slog.Warn("admin account is not configured; set ADMIN_USERNAME and ADMIN_PASSWORD to enable admin access")
+	}
 
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -71,7 +95,7 @@ func run(ctx context.Context) error {
 
 	server := &http.Server{
 		Addr:              address,
-		Handler:           NewHTTPHandler(service),
+		Handler:           NewHTTPHandler(service, auth),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,

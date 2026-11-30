@@ -102,6 +102,53 @@ func (store *AccountStore) ListAccounts(ctx context.Context) ([]Account, error) 
 	return accounts, nil
 }
 
+func (store *AccountStore) ListAccountsByUser(ctx context.Context, userID int64) ([]Account, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+
+	accounts := make([]Account, 0)
+	for _, account := range store.accounts {
+		if account.UserID == userID {
+			accounts = append(accounts, account)
+		}
+	}
+	sort.Slice(accounts, func(i, j int) bool {
+		return accounts[i].ID < accounts[j].ID
+	})
+	return accounts, nil
+}
+
+func (store *AccountStore) DeleteAccount(ctx context.Context, accountID int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if _, ok := store.accounts[accountID]; !ok {
+		return ErrAccountNotFound
+	}
+	delete(store.accounts, accountID)
+	return nil
+}
+
+func (store *AccountStore) ClaimUnownedAccounts(ctx context.Context, userID int64) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	for id, account := range store.accounts {
+		if account.UserID == 0 {
+			account.UserID = userID
+			store.accounts[id] = account
+		}
+	}
+	return nil
+}
+
 func (store *AccountStore) Deposit(
 	ctx context.Context,
 	accountID int,

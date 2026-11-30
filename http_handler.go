@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -20,20 +21,31 @@ import (
 var webFiles embed.FS
 
 type API struct {
-	service *AccountService
+	accounts *AccountService
+	auth     *AuthService
 }
 
-func NewHTTPHandler(service *AccountService) http.Handler {
-	api := &API{service: service}
+const sessionCookieName = "bankapp_session"
+
+type authenticatedUserContextKey struct{}
+
+func NewHTTPHandler(accounts *AccountService, auth *AuthService) http.Handler {
+	api := &API{accounts: accounts, auth: auth}
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/health", api.health)
-	mux.HandleFunc("GET /api/accounts", api.listAccounts)
-	mux.HandleFunc("POST /api/accounts", api.createAccount)
-	mux.HandleFunc("GET /api/accounts/{id}", api.getAccount)
-	mux.HandleFunc("POST /api/accounts/{id}/deposit", api.deposit)
-	mux.HandleFunc("POST /api/accounts/{id}/withdraw", api.withdraw)
-	mux.HandleFunc("POST /api/transfers", api.transfer)
+	mux.HandleFunc("POST /api/auth/register", api.register)
+	mux.HandleFunc("POST /api/auth/login", api.login)
+	mux.Handle("POST /api/auth/logout", api.requireAuth(http.HandlerFunc(api.logout)))
+	mux.Handle("GET /api/auth/me", api.requireAuth(http.HandlerFunc(api.me)))
+	mux.Handle("GET /api/accounts", api.requireAuth(http.HandlerFunc(api.listAccounts)))
+	mux.Handle("POST /api/accounts", api.requireAuth(http.HandlerFunc(api.createAccount)))
+	mux.Handle("GET /api/accounts/{id}", api.requireAuth(http.HandlerFunc(api.getAccount)))
+	mux.Handle("DELETE /api/accounts/{id}", api.requireAuth(http.HandlerFunc(api.deleteAccount)))
+	mux.Handle("POST /api/accounts/{id}/deposit", api.requireAuth(http.HandlerFunc(api.deposit)))
+	mux.Handle("POST /api/accounts/{id}/withdraw", api.requireAuth(http.HandlerFunc(api.withdraw)))
+	mux.Handle("POST /api/transfers", api.requireAuth(http.HandlerFunc(api.transfer)))
+	mux.Handle("GET /api/admin/users", api.requireAuth(http.HandlerFunc(api.listUsers)))
 
 	staticFiles, err := fs.Sub(webFiles, "web")
 	if err != nil {
@@ -41,13 +53,13 @@ func NewHTTPHandler(service *AccountService) http.Handler {
 	}
 	mux.Handle("/", http.FileServerFS(staticFiles))
 
-	return securityHeaders(mux)
+	return securityHeaders(rejectCrossSiteRequests(mux))
 }
 
 func (api *API) health(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
-	if err := api.service.Health(ctx); err != nil {
+	if err := api.accounts.Health(ctx); err != nil {
 		slog.Error("health check failed", "error", err)
 		writeAPIError(w, http.StatusServiceUnavailable, "service_unavailable", "account storage is unavailable")
 		return
@@ -55,8 +67,60 @@ func (api *API) health(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+func (api *API) register(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(w, r, &request); err != nil {
+		writeJSONDecodeError(w, err)
+		return
+	}
+	user, token, err := api.auth.Register(r.Context(), request.Username, request.Password)
+	if err != nil {
+		api.writeError(w, err)
+		return
+	}
+	setSessionCookie(w, r, token)
+	writeJSON(w, http.StatusCreated, map[string]User{"user": user})
+}
+
+func (api *API) login(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(w, r, &request); err != nil {
+		writeJSONDecodeError(w, err)
+		return
+	}
+	user, token, err := api.auth.Login(r.Context(), request.Username, request.Password)
+	if err != nil {
+		api.writeError(w, err)
+		return
+	}
+	setSessionCookie(w, r, token)
+	writeJSON(w, http.StatusOK, map[string]User{"user": user})
+}
+
+func (api *API) logout(w http.ResponseWriter, r *http.Request) {
+	cookie, _ := r.Cookie(sessionCookieName)
+	if cookie != nil {
+		if err := api.auth.Logout(r.Context(), cookie.Value); err != nil {
+			api.writeError(w, err)
+			return
+		}
+	}
+	clearSessionCookie(w, r)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (api *API) me(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]User{"user": authenticatedUser(r)})
+}
+
 func (api *API) listAccounts(w http.ResponseWriter, r *http.Request) {
-	accounts, err := api.service.ListAccounts(r.Context())
+	accounts, err := api.accounts.ListAccountsFor(r.Context(), authenticatedUser(r))
 	if err != nil {
 		api.writeError(w, err)
 		return
@@ -73,7 +137,7 @@ func (api *API) createAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	account, err := api.service.CreateAccount(r.Context(), request.Owner)
+	account, err := api.accounts.CreateAccountForUser(r.Context(), authenticatedUser(r).ID, request.Owner)
 	if err != nil {
 		api.writeError(w, err)
 		return
@@ -88,7 +152,7 @@ func (api *API) getAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	account, err := api.service.GetAccount(r.Context(), accountID)
+	account, err := api.accounts.GetAccountFor(r.Context(), authenticatedUser(r), accountID)
 	if err != nil {
 		api.writeError(w, err)
 		return
@@ -97,17 +161,17 @@ func (api *API) getAccount(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *API) deposit(w http.ResponseWriter, r *http.Request) {
-	api.changeBalance(w, r, api.service.Deposit)
+	api.changeBalance(w, r, api.accounts.DepositFor)
 }
 
 func (api *API) withdraw(w http.ResponseWriter, r *http.Request) {
-	api.changeBalance(w, r, api.service.Withdraw)
+	api.changeBalance(w, r, api.accounts.WithdrawFor)
 }
 
 func (api *API) changeBalance(
 	w http.ResponseWriter,
 	r *http.Request,
-	change func(context.Context, int, Money) (Account, error),
+	change func(context.Context, User, int, Money) (Account, error),
 ) {
 	accountID, err := accountIDFromRequest(r)
 	if err != nil {
@@ -123,7 +187,7 @@ func (api *API) changeBalance(
 		return
 	}
 
-	account, err := change(r.Context(), accountID, request.Amount)
+	account, err := change(r.Context(), authenticatedUser(r), accountID, request.Amount)
 	if err != nil {
 		api.writeError(w, err)
 		return
@@ -146,8 +210,9 @@ func (api *API) transfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fromAccount, toAccount, err := api.service.Transfer(
+	fromAccount, toAccount, err := api.accounts.TransferFor(
 		r.Context(),
+		authenticatedUser(r),
 		request.FromAccountID,
 		request.ToAccountID,
 		request.Amount,
@@ -163,8 +228,85 @@ func (api *API) transfer(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (api *API) deleteAccount(w http.ResponseWriter, r *http.Request) {
+	accountID, err := accountIDFromRequest(r)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_account_id", err.Error())
+		return
+	}
+	if err := api.accounts.DeleteAccount(r.Context(), authenticatedUser(r), accountID); err != nil {
+		api.writeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (api *API) listUsers(w http.ResponseWriter, r *http.Request) {
+	users, err := api.auth.ListUsers(r.Context(), authenticatedUser(r))
+	if err != nil {
+		api.writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, users)
+}
+
+func (api *API) requireAuth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cookie, err := r.Cookie(sessionCookieName)
+		if err != nil {
+			api.writeError(w, ErrUnauthenticated)
+			return
+		}
+		user, err := api.auth.Authenticate(r.Context(), cookie.Value)
+		if err != nil {
+			clearSessionCookie(w, r)
+			api.writeError(w, err)
+			return
+		}
+		ctx := context.WithValue(r.Context(), authenticatedUserContextKey{}, user)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func authenticatedUser(r *http.Request) User {
+	user, _ := r.Context().Value(authenticatedUserContextKey{}).(User)
+	return user
+}
+
+func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    token,
+		Path:     "/",
+		MaxAge:   int(sessionDuration.Seconds()),
+		HttpOnly: true,
+		Secure:   r.TLS != nil,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   r.TLS != nil,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
 func (api *API) writeError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, ErrUnauthenticated), errors.Is(err, ErrInvalidCredentials):
+		writeAPIError(w, http.StatusUnauthorized, "authentication_required", err.Error())
+	case errors.Is(err, ErrForbidden):
+		writeAPIError(w, http.StatusForbidden, "forbidden", err.Error())
+	case errors.Is(err, ErrInvalidUsername), errors.Is(err, ErrInvalidPassword):
+		writeAPIError(w, http.StatusBadRequest, "invalid_credentials", err.Error())
+	case errors.Is(err, ErrUsernameTaken):
+		writeAPIError(w, http.StatusConflict, "username_taken", err.Error())
 	case errors.Is(err, ErrInvalidOwner), errors.Is(err, ErrInvalidAmount), errors.Is(err, ErrSameAccount):
 		writeAPIError(w, http.StatusBadRequest, "validation_error", err.Error())
 	case errors.Is(err, ErrAccountNotFound):
@@ -175,6 +317,25 @@ func (api *API) writeError(w http.ResponseWriter, err error) {
 		slog.Error("API request failed", "error", err)
 		writeAPIError(w, http.StatusInternalServerError, "internal_error", "an unexpected error occurred")
 	}
+}
+
+func rejectCrossSiteRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			if strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "cross-site") {
+				writeAPIError(w, http.StatusForbidden, "cross_site_request", "cross-site requests are not allowed")
+				return
+			}
+			if origin := r.Header.Get("Origin"); origin != "" {
+				parsedOrigin, err := url.Parse(origin)
+				if err != nil || !strings.EqualFold(parsedOrigin.Host, r.Host) {
+					writeAPIError(w, http.StatusForbidden, "cross_site_request", "request origin does not match BankApp")
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func accountIDFromRequest(r *http.Request) (int, error) {

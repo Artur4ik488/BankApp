@@ -8,6 +8,7 @@ const MaxMoney Money = 9_000_000_000_000_000
 
 type Account struct {
 	ID      int    `json:"id"`
+	UserID  int64  `json:"user_id"`
 	Owner   string `json:"owner"`
 	Balance Money  `json:"balance"`
 }
