@@ -259,6 +259,56 @@ func TestPostgresMoneyOperationsReturnCommittedAccounts(t *testing.T) {
 
 func newPostgresIntegrationRepository(t *testing.T) *PostgresAccountRepository {
 	t.Helper()
+	pool := newPostgresIntegrationPool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := RunMigrations(ctx, pool); err != nil {
+		t.Fatalf("apply migrations: %v", err)
+	}
+	return NewPostgresAccountRepository(pool)
+}
+
+func TestPostgresMigratesExistingAccounts(t *testing.T) {
+	pool := newPostgresIntegrationPool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	for _, file := range []string{"001_create_accounts.sql", "002_add_identity_and_ownership.sql"} {
+		sql, err := migrationFiles.ReadFile("migrations/" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, string(sql)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO accounts (owner, balance) VALUES ('Legacy', 1250)`); err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan error, 2)
+	for range 2 {
+		go func() { results <- RunMigrations(ctx, pool) }()
+	}
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	repo := NewPostgresAccountRepository(pool)
+	account, err := repo.GetAccount(ctx, 1)
+	if err != nil || account.UserID != 0 || account.Balance != 1250 {
+		t.Fatalf("migration changed existing account: %+v, %v", account, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE accounts SET balance = $1 WHERE id = 1`, MaxMoney+1); err == nil {
+		t.Fatal("PostgreSQL accepted a balance above MaxMoney")
+	}
+	activity, err := repo.ListActivity(ctx, 1)
+	if err != nil || len(activity) != 0 {
+		t.Fatalf("expected empty activity after migration: %+v, %v", activity, err)
+	}
+}
+
+func newPostgresIntegrationPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
 	databaseURL := os.Getenv("TEST_DATABASE_URL")
 	if databaseURL == "" {
 		t.Skip("TEST_DATABASE_URL is not set; skipping PostgreSQL integration test")
@@ -308,11 +358,7 @@ func newPostgresIntegrationRepository(t *testing.T) *PostgresAccountRepository {
 	if err := pool.Ping(ctx); err != nil {
 		t.Fatalf("ping schema pool: %v", err)
 	}
-	if err := RunMigrations(ctx, pool); err != nil {
-		t.Fatalf("apply migrations: %v", err)
-	}
-
-	return NewPostgresAccountRepository(pool)
+	return pool
 }
 
 func createIntegrationAccount(

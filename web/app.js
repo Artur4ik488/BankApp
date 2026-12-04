@@ -7,10 +7,18 @@ const state = {
   deleteAccountID: null,
   authMode: "login",
   activity: [],
+  recipient: null,
+  pendingTransfer: null,
+  unconfirmedTransfer: null,
+  receivingAccountID: 0,
+  renameAccountID: null,
 };
 
-const MAX_MONEY_CENTS = 9_000_000_000_000_000;
+const MAX_MONEY_CENTS = 9_000_000_000_000_000n;
 const API_TIMEOUT_MS = 10_000;
+let dashboardRequest = 0;
+let recipientRequest = 0;
+let activityRequest = 0;
 
 const elements = {
   authScreen: document.querySelector("#auth-screen"),
@@ -35,8 +43,8 @@ const elements = {
   sidebarUsername: document.querySelector("#sidebar-username"),
   sidebarRole: document.querySelector("#sidebar-role"),
   sidebarAvatar: document.querySelector("#sidebar-avatar"),
-  balanceScope: document.querySelector("#balance-scope"),
-  accountsEyebrow: document.querySelector("#accounts-eyebrow"),
+  pageTitle: document.querySelector("#page-title"),
+  dashboardFeedback: document.querySelector("#dashboard-feedback"),
   createDialog: document.querySelector("#create-account-dialog"),
   createForm: document.querySelector("#create-account-form"),
   createSubmit: document.querySelector("#create-account-submit"),
@@ -47,39 +55,64 @@ const elements = {
   moneyEyebrow: document.querySelector("#money-eyebrow"),
   moneySubmit: document.querySelector("#money-submit"),
   moneyAmount: document.querySelector("#money-amount"),
+  moneyFeedback: document.querySelector("#money-feedback"),
   selectedAccount: document.querySelector("#selected-account"),
   deleteDialog: document.querySelector("#delete-account-dialog"),
   deleteForm: document.querySelector("#delete-account-form"),
   deleteSubmit: document.querySelector("#delete-account-submit"),
   deleteCopy: document.querySelector("#delete-account-copy"),
+  deleteFeedback: document.querySelector("#delete-account-feedback"),
   transferForm: document.querySelector("#transfer-form"),
+  transferEmpty: document.querySelector("#transfer-empty"),
   transferFrom: document.querySelector("#transfer-from"),
   transferTo: document.querySelector("#transfer-to"),
   transferAmount: document.querySelector("#transfer-amount"),
   transferHint: document.querySelector("#transfer-hint"),
+  ownDestination: document.querySelector("#transfer-own"),
+  recipientDestination: document.querySelector("#transfer-recipient"),
+  recipientInput: document.querySelector("#recipient-username"),
+  recipientStatus: document.querySelector("#recipient-status"),
+  findRecipient: document.querySelector("#find-recipient"),
+  reviewButton: document.querySelector("#review-transfer"),
+  reviewDialog: document.querySelector("#transfer-review-dialog"),
+  reviewForm: document.querySelector("#transfer-review-form"),
+  sendButton: document.querySelector("#send-transfer"),
+  sendFeedback: document.querySelector("#send-feedback"),
   activityList: document.querySelector("#activity-list"),
   adminUserList: document.querySelector("#admin-user-list"),
   adminUserCount: document.querySelector("#admin-user-count"),
   adminAccountCount: document.querySelector("#admin-account-count"),
+  adminAccountList: document.querySelector("#admin-account-list"),
+  adminFilter: document.querySelector("#admin-account-filter"),
   toastRegion: document.querySelector("#toast-region"),
+  profileForm: document.querySelector("#profile-form"),
+  receivingForm: document.querySelector("#receiving-form"),
+  receivingAccount: document.querySelector("#receiving-account"),
+  receiptDialog: document.querySelector("#receipt-dialog"),
+  pendingNotice: document.querySelector("#pending-notice"),
+  renameDialog: document.querySelector("#rename-dialog"),
+  renameForm: document.querySelector("#rename-form"),
 };
 
 const currency = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
 function formatMoney(cents) {
-  return currency.format(cents / 100);
+  const exact = BigInt(cents);
+  const fraction = String(exact % 100n).padStart(2, "0");
+  return currency.formatToParts(exact / 100n).map((part) => part.type === "fraction" ? fraction : part.value).join("");
 }
 
 function amountToCents(value) {
-  const normalized = String(value).trim();
-  if (!/^\d+(\.\d{1,2})?$/.test(normalized)) {
+  const normalized = value.trim().replace(",", ".").replace(/^\./, "0.");
+  if (!/^\d{1,14}(\.\d{1,2})?$/.test(normalized)) {
     throw new Error("Enter a valid amount with no more than two decimal places.");
   }
-  const cents = Math.round((Number(normalized) + Number.EPSILON) * 100);
-  if (!Number.isSafeInteger(cents) || cents <= 0 || cents > MAX_MONEY_CENTS) {
+  const [whole, fraction = ""] = normalized.split(".");
+  const cents = BigInt(whole) * 100n + BigInt(fraction.padEnd(2, "0"));
+  if (cents <= 0n || cents > MAX_MONEY_CENTS) {
     throw new Error("Enter an amount greater than zero and within the supported limit.");
   }
-  return cents;
+  return Number(cents);
 }
 
 function escapeHTML(value) {
@@ -99,8 +132,13 @@ async function api(path, options = {}) {
   if (options.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
 
   let response;
+  let payload;
   try {
     response = await fetch(path, { ...options, headers, signal: controller.signal });
+    payload = response.status === 204 ? null : await response.json().catch((error) => {
+      if (error.name === "AbortError" || response.ok) throw error;
+      return null;
+    });
   } catch (error) {
     if (error.name === "AbortError") throw new Error("The request timed out. Please try again.");
     throw new Error("Could not reach BankApp. Check that the server is running.");
@@ -108,7 +146,6 @@ async function api(path, options = {}) {
     clearTimeout(timeout);
   }
 
-  const payload = response.status === 204 ? null : await response.json().catch(() => null);
   if (!response.ok) {
     const error = new Error(payload?.error?.message || `Request failed with status ${response.status}.`);
     error.status = response.status;
@@ -127,40 +164,87 @@ function setAuthMode(mode) {
   elements.registerTab.setAttribute("aria-selected", String(registering));
   elements.authTitle.textContent = registering ? "Create your user" : "Sign in to BankApp";
   elements.authDescription.textContent = registering
-    ? "Choose a username and a password with at least 12 characters."
+    ? "Choose a unique username and a passphrase with at least 15 characters."
     : "Use your username and password to open your dashboard.";
   elements.authHint.textContent = registering
     ? "New registrations always receive standard user access."
     : "Admin access is configured by the server owner.";
   elements.authSubmit.textContent = registering ? "Create user" : "Sign in";
   elements.authPassword.autocomplete = registering ? "new-password" : "current-password";
+  elements.authPassword.minLength = registering ? 15 : 0;
+  elements.authUsername.pattern = registering ? "[A-Za-z0-9_\\-]{3,32}" : ".*";
+  elements.authUsername.maxLength = registering ? 32 : 64;
 }
 
 function showAuth() {
   state.user = null;
   state.accounts = [];
   state.users = [];
+  state.activity = [];
+  state.pendingTransfer = null;
+  state.unconfirmedTransfer = null;
+  state.receivingAccountID = 0;
+  resetRecipient();
+  elements.transferForm.reset();
+  elements.adminFilter.value = "";
+  for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   elements.appShell.hidden = true;
   elements.authScreen.hidden = false;
+  document.title = "Sign in · BankApp";
   elements.authPassword.value = "";
   requestAnimationFrame(() => elements.authUsername.focus());
 }
 
 async function showApp(user) {
   state.user = user;
-  state.activity = readActivity();
+  state.unconfirmedTransfer = user.role === "user" ? readUnconfirmedTransfer() : null;
+  elements.dashboardFeedback.textContent = "";
   elements.authScreen.hidden = true;
   elements.appShell.hidden = false;
   elements.sidebarUsername.textContent = user.username;
   elements.sidebarRole.textContent = user.role === "admin" ? "Administrator" : "User access";
   elements.sidebarAvatar.textContent = initials(user.username) || "U";
-  elements.balanceScope.textContent = user.role === "admin" ? "All accounts" : "Your accounts";
-  elements.accountsEyebrow.textContent = user.role === "admin" ? "System portfolio" : "Your portfolio";
-  for (const element of document.querySelectorAll(".admin-only")) {
-    element.hidden = user.role !== "admin";
-  }
+  document.querySelector("#today-label").textContent = `@${user.username}`;
+  const admin = user.role === "admin";
+  document.querySelector("#admin-nav").hidden = !admin;
+  document.querySelector(".sidebar .brand").hash = admin ? "admin-panel" : "overview";
+  for (const link of document.querySelectorAll(".customer-only")) link.hidden = admin;
+  const page = renderPage();
+  renderDashboard();
   renderActivity();
-  await loadDashboard();
+  renderProfile();
+  if (admin) void loadAdminLogs();
+  if (page === "activity") await loadActivity();
+  else await loadDashboard();
+}
+
+function renderPage({ focus = false } = {}) {
+  if (!state.user) return;
+  const titles = { overview: "Overview", accounts: "Accounts", transfer: "Transfer", activity: "Activity", "admin-panel": "Admin panel" };
+  let page = window.location.hash.slice(1);
+  if (state.user.role === "admin") page = "admin-panel";
+  else if (!Object.hasOwn(titles, page) || page === "admin-panel") page = "overview";
+  if (window.location.hash && window.location.hash !== `#${page}`) {
+    window.history.replaceState(null, "", `#${page}`);
+  }
+  for (const section of document.querySelectorAll("[data-page]")) section.hidden = section.id !== page;
+  for (const link of document.querySelectorAll(".nav-link")) {
+    const active = link.hash === `#${page}`;
+    link.classList.toggle("active", active);
+    if (active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  elements.pageTitle.textContent = titles[page];
+  document.title = `${titles[page]} · BankApp`;
+  if (focus) {
+    window.scrollTo({ top: 0, behavior: "instant" });
+    elements.pageTitle.focus({ preventScroll: true });
+  }
+  return page;
+}
+
+function ownAccounts() {
+  return state.accounts.filter((account) => account.user_id === state.user?.id);
 }
 
 function setConnection(online) {
@@ -171,40 +255,44 @@ function setConnection(online) {
 }
 
 async function loadDashboard({ quiet = false } = {}) {
-  if (!quiet) {
-    elements.accountList.innerHTML = `<div class="empty-state loading-state"><span class="loader"></span><p>Loading accounts…</p></div>`;
-  }
+  const user = state.user;
+  if (!user) return;
+  const request = ++dashboardRequest;
+  if (!quiet) elements.dashboardFeedback.textContent = "Loading accounts…";
   try {
-    const requests = [api("/api/accounts")];
-    if (state.user.role === "admin") requests.push(api("/api/admin/users"));
-    const [accounts, users = []] = await Promise.all(requests);
+    const admin = user.role === "admin";
+    const [accounts, secondary] = await Promise.all(admin
+      ? [api("/api/admin/accounts"), api("/api/admin/users")]
+      : [api("/api/accounts"), api("/api/receiving-account")]);
+    if (request !== dashboardRequest || user !== state.user) return;
     state.accounts = accounts;
-    state.users = users;
+    state.users = admin ? secondary : [];
+    state.receivingAccountID = admin ? 0 : secondary.account_id;
+    elements.dashboardFeedback.textContent = "";
     setConnection(true);
     renderDashboard();
   } catch (error) {
-    if (error.status === 401) {
-      showAuth();
-      showToast("Session ended", "Sign in again to continue.", true);
-      return;
-    }
+    if (request !== dashboardRequest || user !== state.user) return;
+    if (handleExpiredSession(error, user)) return;
     setConnection(false);
-    elements.accountList.innerHTML = `<div class="empty-state"><p>We couldn't load the dashboard.</p><button class="button button-dark" type="button" data-retry>Try again</button></div>`;
-    elements.accountList.querySelector("[data-retry]")?.addEventListener("click", () => loadDashboard());
-    showToast("Connection problem", error.message, true);
+    elements.dashboardFeedback.textContent = `Could not refresh accounts. ${error.message}`;
   }
 }
 
 function renderDashboard() {
-  const total = state.accounts.reduce((sum, account) => sum + account.balance, 0);
-  const largest = state.accounts.reduce((max, account) => Math.max(max, account.balance), 0);
+  if (state.user.role === "admin") {
+    renderAdminPanel();
+    return;
+  }
+  const accounts = ownAccounts();
+  const total = accounts.reduce((sum, account) => sum + BigInt(account.balance), 0n);
+  const largest = accounts.reduce((max, account) => Math.max(max, account.balance), 0);
   elements.totalBalance.textContent = formatMoney(total);
   elements.largestBalance.textContent = formatMoney(largest);
-  elements.accountCount.textContent = state.accounts.length;
+  elements.accountCount.textContent = accounts.length;
   elements.lastUpdated.textContent = `Updated ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
   renderAccounts();
   renderTransferOptions();
-  if (state.user.role === "admin") renderAdminPanel();
 }
 
 function usernameForAccount(account) {
@@ -212,45 +300,85 @@ function usernameForAccount(account) {
 }
 
 function renderAccounts() {
-  if (state.accounts.length === 0) {
+  const accounts = ownAccounts();
+  elements.receivingForm.hidden = accounts.length === 0;
+  fillAccountSelect(elements.receivingAccount, accounts);
+  if (state.receivingAccountID) elements.receivingAccount.value = String(state.receivingAccountID);
+  if (accounts.length === 0) {
     elements.accountList.innerHTML = `<div class="empty-state"><p>No accounts yet. Create the first one to start using the demo.</p><button class="button button-dark" type="button" data-create-first>Create account</button></div>`;
     elements.accountList.querySelector("[data-create-first]")?.addEventListener("click", openCreateDialog);
     return;
   }
 
-  elements.accountList.innerHTML = state.accounts.map((account) => {
-    const userLabel = state.user.role === "admin" ? ` · ${escapeHTML(usernameForAccount(account))}` : "";
-    const deleteButton = state.user.role === "admin"
-      ? `<button class="mini-button danger" type="button" data-delete-account="${account.id}" data-short-label="×" aria-label="Delete ${escapeHTML(account.owner)}">Delete</button>`
-      : "";
-    return `<article class="account-row">
-      <span class="account-avatar" aria-hidden="true">${escapeHTML(initials(account.owner))}</span>
-      <div class="account-details"><strong>${escapeHTML(account.owner)}</strong><span>Account ···· ${String(account.id).padStart(4, "0")}${userLabel}</span></div>
-      <strong class="account-balance">${formatMoney(account.balance)}</strong>
-      <div class="account-actions">
-        <button class="mini-button" type="button" data-operation="deposit" data-account-id="${account.id}" data-short-label="+">+ Add</button>
-        <button class="mini-button" type="button" data-operation="withdraw" data-account-id="${account.id}" data-short-label="−">− Take</button>
-        ${deleteButton}
-      </div>
-    </article>`;
-  }).join("");
+  elements.accountList.innerHTML = accounts.map((account) => renderAccountRow(account,
+    `<button class="mini-button" type="button" data-transfer-account="${account.id}">Transfer</button>
+     <button class="mini-button" type="button" data-operation="withdraw" data-account-id="${account.id}">Withdraw</button>`
+  )).join("");
+}
+
+function renderAccountRow(account, actions, owner = "") {
+  return `<article class="account-row">
+    <span class="account-avatar" aria-hidden="true">${escapeHTML(initials(account.owner))}</span>
+    <div class="account-details"><strong>${escapeHTML(account.owner)}</strong><span>#${account.id}${owner ? ` · ${escapeHTML(owner)}` : ""}</span></div>
+    <strong class="account-balance">${formatMoney(account.balance)}</strong>
+    <div class="account-actions">${actions}</div>
+  </article>`;
+}
+
+function transferMode() {
+  return elements.transferForm.elements.namedItem("transfer-mode").value;
 }
 
 function renderTransferOptions() {
-  const previousFrom = Number(elements.transferFrom.value);
-  const previousTo = Number(elements.transferTo.value);
-  const options = state.accounts.map((account) => `<option value="${account.id}">${escapeHTML(account.owner)} · ${formatMoney(account.balance)}</option>`).join("");
-  elements.transferFrom.innerHTML = options || '<option value="">No accounts available</option>';
-  elements.transferTo.innerHTML = options || '<option value="">No accounts available</option>';
-  if (state.accounts.some((account) => account.id === previousFrom)) elements.transferFrom.value = String(previousFrom);
-  if (state.accounts.some((account) => account.id === previousTo)) elements.transferTo.value = String(previousTo);
-  else if (state.accounts.length > 1) elements.transferTo.selectedIndex = 1;
-  const submit = elements.transferForm.querySelector('button[type="submit"]');
-  submit.disabled = state.accounts.length < 2;
-  elements.transferHint.textContent = state.accounts.length < 2 ? "Create at least two accounts to make a transfer." : "Both balances update in one database transaction.";
+  const accounts = ownAccounts();
+  const own = transferMode() === "own";
+  const pending = Boolean(state.unconfirmedTransfer);
+  elements.pendingNotice.hidden = !pending;
+  elements.transferForm.hidden = pending || accounts.length === 0;
+  elements.transferEmpty.hidden = pending || accounts.length !== 0;
+  elements.ownDestination.hidden = !own;
+  elements.transferTo.disabled = !own;
+  elements.recipientDestination.hidden = own;
+  elements.recipientInput.disabled = own;
+  fillAccountSelect(elements.transferFrom, accounts);
+  fillAccountSelect(elements.transferTo, accounts.filter((account) => String(account.id) !== elements.transferFrom.value));
+  elements.reviewButton.disabled = accounts.length < (own ? 2 : 1);
+  const source = accounts.find((account) => String(account.id) === elements.transferFrom.value);
+  if (own && accounts.length === 1) {
+    elements.transferHint.textContent = "Create a second account for this option, or choose Another user.";
+  } else if (source?.balance === 0) {
+    elements.transferHint.textContent = "This account has no funds. Choose a funded account or ask an administrator to add demo funds.";
+  } else {
+    elements.transferHint.textContent = "";
+  }
+}
+
+function fillAccountSelect(select, accounts) {
+  const previous = select.value;
+  select.innerHTML = accounts.map((account) =>
+    `<option value="${account.id}">${escapeHTML(account.owner)} (#${account.id}) · ${formatMoney(account.balance)}</option>`
+  ).join("") || '<option value="">No accounts available</option>';
+  if (accounts.some((account) => String(account.id) === previous)) select.value = previous;
+}
+
+function renderAdminAccounts() {
+  const query = elements.adminFilter.value.trim().toLowerCase().replace(/^[@#]/, "");
+  const accounts = state.accounts.filter((account) => {
+    if (/^\d+$/.test(query)) return String(account.id) === query;
+    return [account.owner, usernameForAccount(account)].some((value) => value.toLowerCase().includes(query));
+  });
+  elements.adminAccountList.innerHTML = accounts.map((account) => renderAccountRow(account, `
+    <button class="mini-button" type="button" data-operation="credit" data-account-id="${account.id}">Add balance</button>
+    <button class="mini-button" type="button" data-rename-account="${account.id}">Rename</button>
+    <button class="mini-button danger" type="button" data-delete-account="${account.id}" ${account.balance === 0 ? "" : "disabled"}>
+      ${account.balance === 0 ? "Close account" : "Balance must be zero"}
+    </button>`,
+    usernameForAccount(account)
+  )).join("") || '<p class="form-hint">No matching accounts.</p>';
 }
 
 function renderAdminPanel() {
+  renderAdminAccounts();
   elements.adminUserCount.textContent = state.users.length;
   elements.adminAccountCount.textContent = state.accounts.length;
   elements.adminUserList.innerHTML = state.users.map((user) => {
@@ -272,19 +400,25 @@ function openMoneyDialog(operation, accountID) {
   state.operation = operation;
   state.accountID = accountID;
   elements.moneyForm.reset();
-  elements.moneyTitle.textContent = operation === "deposit" ? "Add money" : "Withdraw money";
-  elements.moneyEyebrow.textContent = operation === "deposit" ? "Grow the balance" : "Take from balance";
-  elements.moneySubmit.textContent = operation === "deposit" ? "Add money" : "Withdraw";
-  elements.selectedAccount.innerHTML = `<strong>${escapeHTML(account.owner)}</strong><span>${formatMoney(account.balance)} available</span>`;
+  document.querySelector("#credit-reason-field").hidden = operation !== "credit";
+  document.querySelector("#credit-reason").disabled = operation !== "credit";
+  elements.moneyTitle.textContent = operation === "credit" ? "Add balance" : "Withdraw money";
+  elements.moneyEyebrow.textContent = operation === "credit" ? "Admin credit" : "Your account";
+  elements.moneySubmit.textContent = operation === "credit" ? "Add balance" : "Withdraw";
+  elements.moneyFeedback.textContent = "";
+  const owner = operation === "credit" ? ` · ${usernameForAccount(account)}` : "";
+  elements.selectedAccount.innerHTML = `<strong>${escapeHTML(account.owner)} (#${account.id})${escapeHTML(owner)}</strong><span>${formatMoney(account.balance)} available</span>`;
   elements.moneyDialog.showModal();
   requestAnimationFrame(() => elements.moneyAmount.focus());
 }
 
 function openDeleteDialog(accountID) {
   const account = state.accounts.find((item) => item.id === accountID);
-  if (!account || state.user.role !== "admin") return;
+  if (!account || account.balance !== 0 || state.user.role !== "admin") return;
   state.deleteAccountID = accountID;
-  elements.deleteCopy.textContent = `${account.owner} currently holds ${formatMoney(account.balance)}. This action cannot be undone.`;
+  elements.deleteForm.reset();
+  elements.deleteCopy.textContent = `${account.owner} (#${account.id}) is empty and will be permanently closed. Any saved activity stays visible to its owner.`;
+  elements.deleteFeedback.textContent = "";
   elements.deleteDialog.showModal();
 }
 
@@ -296,40 +430,130 @@ function setBusy(button, busy, busyLabel = "Working…") {
   } else {
     button.textContent = button.dataset.originalLabel || button.textContent;
     button.disabled = false;
+    delete button.dataset.originalLabel;
   }
 }
 
-function activityStorageKey() {
-  return `bankapp-activity-${state.user?.id || "guest"}`;
-}
-
-function readActivity() {
+async function loadActivity() {
+  const user = state.user;
+  if (user?.role !== "user") return;
+  const request = ++activityRequest;
+  elements.dashboardFeedback.textContent = "";
   try {
-    const activity = JSON.parse(sessionStorage.getItem(activityStorageKey()) || "[]");
-    return Array.isArray(activity) ? activity.slice(0, 8) : [];
-  } catch {
-    return [];
+    const activity = await api("/api/activity");
+    if (request !== activityRequest || user !== state.user) return;
+    state.activity = activity;
+    renderActivity();
+  } catch (error) {
+    if (request !== activityRequest || handleExpiredSession(error, user)) return;
+    elements.dashboardFeedback.textContent = `Could not refresh activity. ${error.message}`;
   }
-}
-
-function saveActivity() {
-  try { sessionStorage.setItem(activityStorageKey(), JSON.stringify(state.activity)); } catch { /* Optional browser storage. */ }
-}
-
-function recordActivity(type, title, detail) {
-  state.activity.unshift({ id: globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`, type, title, detail, time: new Date().toISOString() });
-  state.activity = state.activity.slice(0, 8);
-  saveActivity();
-  renderActivity();
 }
 
 function renderActivity() {
   if (state.activity.length === 0) {
-    elements.activityList.innerHTML = `<div class="empty-activity"><span>◎</span><p>Deposits, withdrawals, transfers, and admin actions will appear here.</p></div>`;
+    elements.activityList.innerHTML = `<div class="empty-activity"><p>New credits, withdrawals, and transfers will appear here.</p></div>`;
     return;
   }
-  const icons = { deposit: "+", withdraw: "−", transfer: "↗", account: "○", delete: "×" };
-  elements.activityList.innerHTML = state.activity.map((item) => `<article class="activity-item"><span class="activity-icon" aria-hidden="true">${icons[item.type] || "·"}</span><div class="activity-copy"><strong>${escapeHTML(item.title)}</strong><span>${escapeHTML(item.detail)}</span></div><time class="activity-time" datetime="${item.time}">${new Date(item.time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time></article>`).join("");
+  const labels = { credit: "Admin credit", withdrawal: "Withdrawal", sent: "Transfer sent", received: "Transfer received" };
+  elements.activityList.innerHTML = state.activity.map((item) => {
+    const sign = item.kind === "credit" || item.kind === "received" ? "+" : "−";
+    const timestamp = new Date(item.created_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+    return `<article class="activity-item">
+      <div class="activity-copy">
+        <strong>${labels[item.kind]}</strong>
+        <span>${escapeHTML(item.account_name)} (#${item.account_id})</span>
+      </div>
+      <time class="activity-time" datetime="${escapeHTML(item.created_at)}">${escapeHTML(timestamp)}</time>
+      <div class="activity-amount">
+        <strong>${sign}${formatMoney(item.amount)}</strong>
+        ${item.reference ? `<button class="text-button" type="button" data-receipt="${escapeHTML(item.reference)}">Receipt</button>` : ""}
+      </div>
+    </article>`;
+  }).join("");
+}
+
+function fullName(person) {
+  return [person.first_name, person.middle_name, person.last_name].filter(Boolean).join(" ");
+}
+
+function recipientLabel(person) {
+  return `${fullName(person)} (@${person.username}) · Customer #${person.id} · Account #${person.account_id}`;
+}
+
+function renderProfile() {
+  if (state.user.role !== "user") return;
+  document.querySelector("#customer-id").textContent = `Customer #${state.user.id}`;
+  for (const name of ["first_name", "middle_name", "last_name"]) {
+    elements.profileForm.elements.namedItem(name).value = state.user[name] || "";
+  }
+  document.querySelector("#profile-feedback").textContent = "";
+}
+
+async function loadAdminLogs() {
+  const user = state.user;
+  if (user?.role !== "admin") return;
+  const [audit, errors] = await Promise.allSettled([api("/api/admin/audit"), api("/api/admin/errors")]);
+  if (state.user !== user) return;
+  const auditList = document.querySelector("#admin-audit-list");
+  const errorList = document.querySelector("#admin-error-list");
+  if (audit.status === "rejected" && handleExpiredSession(audit.reason, user)) return;
+  const date = (value) => escapeHTML(new Date(value).toLocaleString());
+  const empty = (message) => `<p class="form-hint">${message}</p>`;
+  auditList.innerHTML = audit.status === "fulfilled" ? audit.value.map((entry) => `
+    <article class="record-row">
+      <div>
+        <strong>${escapeHTML(entry.action)} · Account #${entry.account_id}</strong>
+        <p>${escapeHTML(entry.account_name)} ${entry.amount ? formatMoney(entry.amount) : ""}</p>
+        <p>Reason: ${escapeHTML(entry.reason)}</p>
+      </div>
+      <div><strong>${escapeHTML(entry.outcome.replaceAll("_", " "))}</strong><p>@${escapeHTML(entry.username)} · ${date(entry.created_at)}</p></div>
+    </article>`).join("") || empty("No account changes recorded yet.") : empty("Could not load the audit log.");
+  errorList.innerHTML = errors.status === "fulfilled" ? errors.value.map((entry) => `
+    <article class="record-row">
+      <strong>HTTP ${entry.status} · ${escapeHTML(entry.route)}</strong>
+      <span>${date(entry.created_at)}</span>
+    </article>`).join("") || empty("No server errors recorded since startup.") : empty("Could not load server errors.");
+}
+
+function setUnconfirmedTransfer(transfer) {
+  state.unconfirmedTransfer = transfer;
+  try {
+    const key = `bankapp:unconfirmed:${state.user.id}`;
+    if (transfer) sessionStorage.setItem(key, JSON.stringify(transfer));
+    else sessionStorage.removeItem(key);
+  } catch {
+    // The request can still be retried while the current page stays open.
+  }
+  renderTransferOptions();
+}
+
+function readUnconfirmedTransfer() {
+  try {
+    return JSON.parse(sessionStorage.getItem(`bankapp:unconfirmed:${state.user.id}`)) || null;
+  } catch {
+    return null;
+  }
+}
+
+function openTransferReview(transfer) {
+  state.pendingTransfer = transfer;
+  document.querySelector("#review-from").textContent = transfer.fromLabel;
+  document.querySelector("#review-to").textContent = transfer.toLabel;
+  document.querySelector("#review-amount").textContent = formatMoney(transfer.body.amount);
+  elements.sendFeedback.textContent = "";
+  elements.sendButton.textContent = state.unconfirmedTransfer ? "Retry transfer" : "Send money";
+  elements.reviewDialog.showModal();
+}
+
+function showReceipt(receipt) {
+  document.querySelector("#receipt-reference").textContent = receipt.reference;
+  document.querySelector("#receipt-date").textContent = new Date(receipt.created_at).toLocaleString();
+  document.querySelector("#receipt-from").textContent = `${receipt.source_name} (#${receipt.source_id})`;
+  document.querySelector("#receipt-to").textContent = receipt.recipient
+    ? recipientLabel(receipt.recipient) : `${receipt.target_name} (#${receipt.target_id})`;
+  document.querySelector("#receipt-amount").textContent = formatMoney(receipt.amount);
+  elements.receiptDialog.showModal();
 }
 
 function showToast(title, message, isError = false) {
@@ -340,127 +564,384 @@ function showToast(title, message, isError = false) {
   setTimeout(() => toast.remove(), 4200);
 }
 
+function handleExpiredSession(error, user) {
+  if (user !== state.user) return true;
+  if (error.status !== 401) return false;
+  showAuth();
+  showToast("Session ended", "Sign in again to continue.", true);
+  return true;
+}
+
+function resetRecipient() {
+  recipientRequest++;
+  state.recipient = null;
+  setBusy(elements.findRecipient, false);
+  elements.recipientStatus.textContent = "Enter the exact username they shared with you.";
+}
+
+async function findRecipient() {
+  const query = elements.recipientInput.value.trim();
+  if (!query) {
+    elements.recipientInput.reportValidity();
+    return;
+  }
+  const user = state.user;
+  const request = ++recipientRequest;
+  state.recipient = null;
+  setBusy(elements.findRecipient, true, "Finding…");
+  elements.recipientStatus.textContent = "";
+  try {
+    const recipient = await api(`/api/recipients/${encodeURIComponent(query)}`);
+    if (request !== recipientRequest || user !== state.user) return;
+    state.recipient = recipient;
+    elements.recipientStatus.textContent = recipientLabel(recipient);
+  } catch (error) {
+    if (request !== recipientRequest || handleExpiredSession(error, user)) return;
+    elements.recipientStatus.textContent = error.message;
+  } finally {
+    if (request === recipientRequest) setBusy(elements.findRecipient, false);
+  }
+}
+
 elements.loginTab.addEventListener("click", () => setAuthMode("login"));
 elements.registerTab.addEventListener("click", () => setAuthMode("register"));
 elements.authForm.addEventListener("submit", async (event) => {
   event.preventDefault();
-  setBusy(elements.authSubmit, true, state.authMode === "register" ? "Creating…" : "Signing in…");
+  if (elements.authSubmit.disabled) return;
+  const mode = state.authMode;
+  elements.loginTab.disabled = true;
+  elements.registerTab.disabled = true;
+  setBusy(elements.authSubmit, true, mode === "register" ? "Creating…" : "Signing in…");
   try {
-    const payload = await api(`/api/auth/${state.authMode}`, { method: "POST", body: JSON.stringify({ username: elements.authUsername.value.trim(), password: elements.authPassword.value }) });
+    const payload = await api(`/api/auth/${mode}`, { method: "POST", body: JSON.stringify({ username: elements.authUsername.value.trim(), password: elements.authPassword.value }) });
     elements.authForm.reset();
     await showApp(payload.user);
-    showToast(state.authMode === "register" ? "User created" : "Welcome back", `Signed in as ${payload.user.username}.`);
+    if (state.user === payload.user) showToast(mode === "register" ? "User created" : "Welcome back", `Signed in as ${payload.user.username}.`);
   } catch (error) {
-    showToast(state.authMode === "register" ? "Could not create user" : "Sign in failed", error.message, true);
+    showToast(mode === "register" ? "Could not create user" : "Sign in failed", error.message, true);
   } finally {
+    elements.loginTab.disabled = false;
+    elements.registerTab.disabled = false;
     setBusy(elements.authSubmit, false);
     setAuthMode(state.authMode);
   }
 });
 
-document.querySelector("#logout-button").addEventListener("click", async () => {
-  try { await api("/api/auth/logout", { method: "POST" }); } catch { /* Clear the local view even if the session already expired. */ }
-  showAuth();
+document.querySelector("#logout-button").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  const user = state.user;
+  setBusy(button, true, "Signing out…");
+  try {
+    await api("/api/auth/logout", { method: "POST" });
+    if (state.user === user) showAuth();
+  } catch (error) {
+    if (!handleExpiredSession(error, user)) showToast("Could not sign out", error.message, true);
+  } finally {
+    setBusy(button, false);
+  }
+});
+window.addEventListener("hashchange", () => {
+  const page = renderPage({ focus: true });
+  if (page === "activity") void loadActivity();
+  else if (page) void loadDashboard({ quiet: true });
+});
+document.querySelector("#copy-username").addEventListener("click", async () => {
+  const username = state.user.username;
+  try {
+    await navigator.clipboard.writeText(username);
+    showToast("Username copied", `Share @${username} to receive money.`);
+  } catch {
+    showToast("Your username", username);
+  }
 });
 document.querySelector("#open-create-account").addEventListener("click", openCreateDialog);
 document.querySelector("#refresh-accounts").addEventListener("click", () => loadDashboard({ quiet: true }));
+document.querySelector("#refresh-transfer").addEventListener("click", () => loadDashboard({ quiet: true }));
+document.querySelector("#refresh-activity").addEventListener("click", loadActivity);
+document.querySelector("#refresh-admin").addEventListener("click", () => {
+  void loadDashboard({ quiet: true });
+  void loadAdminLogs();
+});
+document.querySelector("#refresh-logs").addEventListener("click", loadAdminLogs);
+document.querySelector("#resume-transfer").addEventListener("click", () => {
+  if (state.unconfirmedTransfer) openTransferReview(state.unconfirmedTransfer);
+});
+elements.adminFilter.addEventListener("input", renderAdminAccounts);
 
-elements.accountList.addEventListener("click", (event) => {
-  const operationButton = event.target.closest("[data-operation]");
-  if (operationButton) openMoneyDialog(operationButton.dataset.operation, Number(operationButton.dataset.accountId));
-  const deleteButton = event.target.closest("[data-delete-account]");
-  if (deleteButton) openDeleteDialog(Number(deleteButton.dataset.deleteAccount));
+elements.profileForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const user = state.user;
+  const button = elements.profileForm.querySelector('button[type="submit"]');
+  const feedback = document.querySelector("#profile-feedback");
+  if (button.disabled) return;
+  setBusy(button, true, "Saving…");
+  try {
+    const body = Object.fromEntries(new FormData(elements.profileForm));
+    const payload = await api("/api/profile", { method: "PUT", body: JSON.stringify(body) });
+    if (state.user !== user) return;
+    Object.assign(user, payload.user);
+    renderProfile();
+    feedback.textContent = "Profile saved.";
+  } catch (error) {
+    if (!handleExpiredSession(error, user)) feedback.textContent = error.message;
+  } finally {
+    setBusy(button, false);
+  }
 });
 
-elements.createForm.addEventListener("submit", async (event) => {
-  if (event.submitter?.value === "cancel") return;
+elements.receivingForm.addEventListener("submit", async (event) => {
   event.preventDefault();
+  const user = state.user;
+  const feedback = document.querySelector("#receiving-feedback");
+  const button = elements.receivingForm.querySelector('button[type="submit"]');
+  if (button.disabled) return;
+  setBusy(button, true, "Saving…");
+  try {
+    const data = await api("/api/receiving-account", {
+      method: "PUT", body: JSON.stringify({ account_id: Number(elements.receivingAccount.value) }),
+    });
+    if (state.user !== user) return;
+    state.receivingAccountID = data.account_id;
+    feedback.textContent = "Receiving account saved.";
+  } catch (error) {
+    if (!handleExpiredSession(error, user)) feedback.textContent = error.message;
+  } finally {
+    setBusy(button, false);
+  }
+});
+
+elements.activityList.addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-receipt]");
+  if (!button) return;
+  const user = state.user;
+  try {
+    const receipt = await api(`/api/transfers/receipts/${encodeURIComponent(button.dataset.receipt)}`);
+    if (state.user === user && !elements.receiptDialog.open) showReceipt(receipt);
+  } catch (error) {
+    if (!handleExpiredSession(error, user)) showToast("Receipt unavailable", error.message, true);
+  }
+});
+
+function handleAccountAction(event) {
+  const transferButton = event.target.closest("[data-transfer-account]");
+  if (transferButton) {
+    elements.transferForm.elements.namedItem("transfer-mode").value = ownAccounts().length > 1 ? "own" : "recipient";
+    elements.transferFrom.value = transferButton.dataset.transferAccount;
+    renderTransferOptions();
+    window.location.hash = "transfer";
+    return;
+  }
+  const operationButton = event.target.closest("[data-operation]");
+  if (operationButton) openMoneyDialog(operationButton.dataset.operation, Number(operationButton.dataset.accountId));
+  const renameButton = event.target.closest("[data-rename-account]");
+  if (renameButton) {
+    const account = state.accounts.find((item) => String(item.id) === renameButton.dataset.renameAccount);
+    if (account) {
+      state.renameAccountID = account.id;
+      elements.renameForm.reset();
+      document.querySelector("#rename-label").value = account.owner;
+      document.querySelector("#rename-target").textContent = `Account #${account.id}`;
+      document.querySelector("#rename-feedback").textContent = "";
+      elements.renameDialog.showModal();
+    }
+  }
+  const deleteButton = event.target.closest("[data-delete-account]");
+  if (deleteButton) openDeleteDialog(Number(deleteButton.dataset.deleteAccount));
+}
+elements.accountList.addEventListener("click", handleAccountAction);
+elements.adminAccountList.addEventListener("click", handleAccountAction);
+
+elements.createForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (elements.createSubmit.disabled) return;
+  const user = state.user;
   setBusy(elements.createSubmit, true, "Creating…");
   try {
     const account = await api("/api/accounts", { method: "POST", body: JSON.stringify({ owner: elements.ownerInput.value.trim() }) });
+    if (state.user !== user) return;
     elements.createDialog.close();
-    recordActivity("account", "Account created", account.owner);
     showToast("Account created", `${account.owner} is ready.`);
     await loadDashboard({ quiet: true });
-  } catch (error) { showToast("Could not create account", error.message, true); }
+  } catch (error) {
+    if (!handleExpiredSession(error, user)) showToast("Could not create account", error.message, true);
+  }
   finally { setBusy(elements.createSubmit, false); }
 });
 
 elements.moneyForm.addEventListener("submit", async (event) => {
-  if (event.submitter?.value === "cancel") return;
   event.preventDefault();
+  if (elements.moneySubmit.disabled) return;
+  const user = state.user;
+  const { operation, accountID } = state;
+  const credit = operation === "credit";
+  elements.moneyFeedback.textContent = "";
   setBusy(elements.moneySubmit, true);
   try {
     const amount = amountToCents(elements.moneyAmount.value);
-    const account = state.accounts.find((item) => item.id === state.accountID);
-    await api(`/api/accounts/${state.accountID}/${state.operation}`, { method: "POST", body: JSON.stringify({ amount }) });
+    const route = credit ? `/api/admin/accounts/${accountID}/credit` : `/api/accounts/${accountID}/withdraw`;
+    const body = credit ? { amount, reason: document.querySelector("#credit-reason").value } : { amount };
+    const account = await api(route, { method: "POST", body: JSON.stringify(body) });
+    if (state.user !== user) return;
     elements.moneyDialog.close();
-    const pastTense = state.operation === "deposit" ? "Deposited" : "Withdrew";
-    recordActivity(state.operation, `${pastTense} ${formatMoney(amount)}`, account.owner);
-    showToast("Balance updated", `${account.owner} was updated.`);
+    showToast("Balance updated", `${account.owner} now has ${formatMoney(account.balance)}.`);
     await loadDashboard({ quiet: true });
-  } catch (error) { showToast("Could not update balance", error.message, true); }
-  finally { setBusy(elements.moneySubmit, false); }
+  } catch (error) {
+    if (!handleExpiredSession(error, user)) elements.moneyFeedback.textContent = error.message;
+  }
+  finally {
+    setBusy(elements.moneySubmit, false);
+    if (credit) void loadAdminLogs();
+  }
+});
+
+elements.recipientInput.addEventListener("input", resetRecipient);
+elements.findRecipient.addEventListener("click", findRecipient);
+elements.transferForm.addEventListener("change", (event) => {
+  if (event.target.name === "transfer-mode" || event.target === elements.transferFrom) renderTransferOptions();
 });
 
 elements.transferForm.addEventListener("submit", async (event) => {
   event.preventDefault();
-  const submit = elements.transferForm.querySelector('button[type="submit"]');
-  setBusy(submit, true, "Sending…");
+  if (elements.reviewButton.disabled || elements.findRecipient.disabled || state.unconfirmedTransfer) return;
+  const user = state.user;
+  const from = ownAccounts().find((account) => String(account.id) === elements.transferFrom.value);
+  const own = transferMode() === "own";
+  const to = ownAccounts().find((account) => String(account.id) === elements.transferTo.value);
+  const amountInput = elements.transferAmount.value;
+  const recipientInput = elements.recipientInput.value;
   try {
-    const fromID = Number(elements.transferFrom.value);
-    const toID = Number(elements.transferTo.value);
-    const amount = amountToCents(elements.transferAmount.value);
-    if (fromID === toID) throw new Error("Choose two different accounts.");
-    const from = state.accounts.find((account) => account.id === fromID);
-    const to = state.accounts.find((account) => account.id === toID);
-    await api("/api/transfers", { method: "POST", body: JSON.stringify({ from_account_id: fromID, to_account_id: toID, amount }) });
+    const amount = amountToCents(amountInput);
+    if (!from) throw new Error("Choose a source account.");
+    if (amount > from.balance) throw new Error(`Only ${formatMoney(from.balance)} is available in this account. Refresh balances after a recent credit.`);
+    if (own && (!to || from.id === to.id)) throw new Error("Choose a different destination account.");
+    if (!own && !state.recipient) await findRecipient();
+    if (user !== state.user || own !== (transferMode() === "own") ||
+        String(from.id) !== elements.transferFrom.value || amountInput !== elements.transferAmount.value ||
+        (!own && recipientInput !== elements.recipientInput.value)) return;
+    const recipient = own ? null : state.recipient;
+    if (!own && !recipient) return;
+    const body = { from_account_id: from.id, amount };
+    body.to_account_id = own ? to.id : recipient.account_id;
+    if (!own) {
+      body.username = recipient.username;
+      body.recipient_id = recipient.id;
+      body.reviewed_name = fullName(recipient);
+    }
+    const fromLabel = `${from.owner} (#${from.id})`;
+    const toLabel = own ? `${to.owner} (#${to.id})` : recipientLabel(recipient);
+    const key = Array.from(crypto.getRandomValues(new Uint8Array(24)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    openTransferReview({ body, fromLabel, toLabel, key });
+  } catch (error) {
+    elements.transferHint.textContent = error.message;
+  }
+});
+
+elements.reviewForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!state.pendingTransfer || elements.sendButton.disabled) return;
+  const user = state.user;
+  const transfer = state.pendingTransfer;
+  const { body, key } = transfer;
+  const path = body.username ? "/api/transfers/recipient" : "/api/transfers";
+  elements.sendFeedback.textContent = "";
+  setBusy(elements.sendButton, true, "Sending…");
+  setUnconfirmedTransfer(transfer);
+  try {
+    const result = await api(path, {
+      method: "POST", headers: { "Idempotency-Key": key }, body: JSON.stringify(body),
+    });
+    if (!result?.receipt) throw new Error("The server did not return a receipt.");
+    if (user !== state.user) return;
+    setUnconfirmedTransfer(null);
+    state.pendingTransfer = null;
+    elements.reviewDialog.close();
     elements.transferAmount.value = "";
-    recordActivity("transfer", `Transferred ${formatMoney(amount)}`, `${from.owner} → ${to.owner}`);
-    showToast("Transfer complete", `${formatMoney(amount)} moved to ${to.owner}.`);
+    showReceipt(result.receipt);
     await loadDashboard({ quiet: true });
-  } catch (error) { showToast("Transfer failed", error.message, true); }
-  finally { setBusy(submit, false); submit.disabled = state.accounts.length < 2; }
+  } catch (error) {
+    if (handleExpiredSession(error, user)) return;
+    if (error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429) {
+      setUnconfirmedTransfer(null);
+      state.pendingTransfer = null;
+      elements.reviewDialog.close();
+      if (error.code === "recipient_changed") resetRecipient();
+      elements.transferHint.textContent = error.message;
+    } else {
+      elements.sendFeedback.textContent = "Confirmation was interrupted. Retry this transfer to get the final result.";
+    }
+  } finally {
+    setBusy(elements.sendButton, false);
+    if (state.unconfirmedTransfer) elements.sendButton.textContent = "Retry transfer";
+  }
 });
 
 elements.deleteForm.addEventListener("submit", async (event) => {
-  if (event.submitter?.value === "cancel") return;
   event.preventDefault();
-  const account = state.accounts.find((item) => item.id === state.deleteAccountID);
-  setBusy(elements.deleteSubmit, true, "Deleting…");
+  if (elements.deleteSubmit.disabled) return;
+  const user = state.user;
+  const accountID = state.deleteAccountID;
+  const account = state.accounts.find((item) => item.id === accountID);
+  setBusy(elements.deleteSubmit, true, "Closing…");
   try {
-    await api(`/api/accounts/${state.deleteAccountID}`, { method: "DELETE" });
+    const body = {
+      reason: document.querySelector("#close-reason").value,
+      confirm_account_id: Number(document.querySelector("#confirm-account-id").value),
+    };
+    await api(`/api/admin/accounts/${accountID}`, { method: "DELETE", body: JSON.stringify(body) });
+    if (state.user !== user) return;
     elements.deleteDialog.close();
-    recordActivity("delete", "Account deleted", account?.owner || `Account #${state.deleteAccountID}`);
-    showToast("Account deleted", `${account?.owner || "The account"} was removed.`);
+    showToast("Account closed", `${account?.owner || "The account"} was closed.`);
     await loadDashboard({ quiet: true });
-  } catch (error) { showToast("Could not delete account", error.message, true); }
-  finally { setBusy(elements.deleteSubmit, false); }
+  } catch (error) {
+    if (!handleExpiredSession(error, user)) elements.deleteFeedback.textContent = error.message;
+  }
+  finally {
+    setBusy(elements.deleteSubmit, false);
+    void loadAdminLogs();
+  }
 });
 
-document.querySelector("#swap-accounts").addEventListener("click", () => {
-  const from = elements.transferFrom.value;
-  elements.transferFrom.value = elements.transferTo.value;
-  elements.transferTo.value = from;
+elements.renameForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const user = state.user;
+  const button = elements.renameForm.querySelector('button[type="submit"]');
+  if (button.disabled) return;
+  setBusy(button, true, "Saving…");
+  try {
+    const body = {
+      name: document.querySelector("#rename-label").value,
+      reason: document.querySelector("#rename-reason").value,
+    };
+    await api(`/api/admin/accounts/${state.renameAccountID}`, { method: "PATCH", body: JSON.stringify(body) });
+    if (state.user !== user) return;
+    elements.renameDialog.close();
+    await loadDashboard({ quiet: true });
+  } catch (error) {
+    if (!handleExpiredSession(error, user)) document.querySelector("#rename-feedback").textContent = error.message;
+  } finally {
+    setBusy(button, false);
+    void loadAdminLogs();
+  }
 });
-document.querySelector("#clear-activity").addEventListener("click", () => {
-  state.activity = [];
-  try { sessionStorage.removeItem(activityStorageKey()); } catch { /* Optional browser storage. */ }
-  renderActivity();
-});
+
 for (const dialog of document.querySelectorAll("dialog")) {
-  dialog.addEventListener("click", (event) => { if (event.target === dialog) dialog.close(); });
+  const isPending = () => Boolean(dialog.querySelector("button:disabled"));
+  dialog.addEventListener("click", (event) => {
+    if ((event.target === dialog || event.target.closest("[data-close-dialog]")) && !isPending()) dialog.close();
+  });
+  dialog.addEventListener("cancel", (event) => { if (isPending()) event.preventDefault(); });
 }
-
-document.querySelector("#today-label").textContent = new Intl.DateTimeFormat("en-US", { weekday: "long", month: "long", day: "numeric" }).format(new Date());
 
 async function bootstrap() {
   setAuthMode("login");
+  elements.authSubmit.disabled = true;
   try {
     const payload = await api("/api/auth/me");
     await showApp(payload.user);
   } catch {
     showAuth();
+  } finally {
+    elements.authSubmit.disabled = false;
   }
 }
 

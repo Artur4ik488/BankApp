@@ -1,5 +1,7 @@
 package main
 
+import "time"
+
 type Money int64
 
 // MaxMoney stays below JavaScript's largest exactly representable integer so
@@ -12,6 +14,26 @@ type Account struct {
 	Owner   string `json:"owner"`
 	Balance Money  `json:"balance"`
 }
+
+type ActivityKind string
+
+const (
+	ActivityCredit     ActivityKind = "credit"
+	ActivityWithdrawal ActivityKind = "withdrawal"
+	ActivitySent       ActivityKind = "sent"
+	ActivityReceived   ActivityKind = "received"
+)
+
+type AccountActivity struct {
+	AccountID   int          `json:"account_id"`
+	AccountName string       `json:"account_name"`
+	Kind        ActivityKind `json:"kind"`
+	Amount      Money        `json:"amount"`
+	CreatedAt   time.Time    `json:"created_at"`
+	Reference   string       `json:"reference,omitempty"`
+}
+
+const activityLimit = 50
 
 func (account *Account) Deposit(amount Money) error {
 	if amount <= 0 {

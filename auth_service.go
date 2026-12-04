@@ -43,6 +43,14 @@ func (service *AuthService) Register(
 	if err != nil {
 		return User{}, "", err
 	}
+	for _, character := range username {
+		if character > unicode.MaxASCII {
+			return User{}, "", ErrInvalidUsername
+		}
+	}
+	if !strongPassphrase(password) {
+		return User{}, "", ErrWeakPassword
+	}
 	passwordHash, err := hashPassword(password)
 	if err != nil {
 		return User{}, "", fmt.Errorf("hash password: %w", err)
@@ -62,6 +70,9 @@ func (service *AuthService) Login(
 	ctx context.Context,
 	username, password string,
 ) (User, string, error) {
+	if len(password) > MaxPasswordLength*utf8.UTFMax || len(username) > MaxUsernameLength*utf8.UTFMax {
+		return User{}, "", ErrInvalidCredentials
+	}
 	usernameKey := strings.ToLower(strings.TrimSpace(username))
 	user, passwordHash, err := service.repository.GetUserByUsernameKey(ctx, usernameKey)
 	if err != nil {
@@ -103,6 +114,20 @@ func (service *AuthService) BootstrapAdmin(
 	if err != nil {
 		return User{}, err
 	}
+	existing, existingHash, err := service.repository.GetUserByUsernameKey(ctx, usernameKey)
+	if err == nil {
+		if !existing.IsAdmin() {
+			return User{}, ErrUsernameTaken
+		}
+		if existing.Username == username && password != "change-this-admin-password" && verifyPassword(existingHash, password) {
+			return existing, nil
+		}
+	} else if !errors.Is(err, ErrUserNotFound) {
+		return User{}, err
+	}
+	if !strongPassphrase(password) {
+		return User{}, ErrWeakPassword
+	}
 	passwordHash, err := hashPassword(password)
 	if err != nil {
 		return User{}, fmt.Errorf("hash admin password: %w", err)
@@ -130,22 +155,79 @@ func (service *AuthService) newSession(ctx context.Context, userID int64) (strin
 	return token, nil
 }
 
-func validateCredentials(username, password string) (string, string, error) {
+func (service *AuthService) FindRecipient(ctx context.Context, username string) (User, error) {
+	username, err := validateUsername(strings.TrimPrefix(strings.TrimSpace(username), "@"))
+	if err != nil {
+		return User{}, err
+	}
+	user, _, err := service.repository.GetUserByUsernameKey(ctx, strings.ToLower(username))
+	if errors.Is(err, ErrUserNotFound) {
+		return User{}, ErrRecipientNotFound
+	}
+	return user, err
+}
+
+func (service *AuthService) UpdateProfile(ctx context.Context, actor User, profile Profile) (User, error) {
+	if actor.Role != RoleUser {
+		return User{}, ErrForbidden
+	}
+	for _, name := range []*string{&profile.FirstName, &profile.MiddleName, &profile.LastName} {
+		*name = strings.Join(strings.Fields(*name), " ")
+		if utf8.RuneCountInString(*name) > 60 {
+			return User{}, ErrInvalidProfile
+		}
+		for _, character := range *name {
+			if !unicode.IsLetter(character) && !unicode.IsMark(character) && !strings.ContainsRune(" -'’‐.", character) {
+				return User{}, ErrInvalidProfile
+			}
+		}
+		if *name != "" && strings.IndexFunc(*name, unicode.IsLetter) < 0 {
+			return User{}, ErrInvalidProfile
+		}
+	}
+	if !profile.complete() {
+		return User{}, ErrInvalidProfile
+	}
+	if err := service.repository.UpdateProfile(ctx, actor.ID, profile); err != nil {
+		return User{}, err
+	}
+	actor.Profile = profile
+	return actor, nil
+}
+
+func validateUsername(username string) (string, error) {
 	username = strings.TrimSpace(username)
 	usernameLength := utf8.RuneCountInString(username)
 	if usernameLength < MinUsernameLength || usernameLength > MaxUsernameLength {
-		return "", "", ErrInvalidUsername
+		return "", ErrInvalidUsername
 	}
 	for _, character := range username {
 		if !unicode.IsLetter(character) && !unicode.IsDigit(character) && character != '_' && character != '-' {
-			return "", "", ErrInvalidUsername
+			return "", ErrInvalidUsername
 		}
+	}
+	return username, nil
+}
+
+func validateCredentials(username, password string) (string, string, error) {
+	username, err := validateUsername(username)
+	if err != nil {
+		return "", "", err
 	}
 	passwordLength := utf8.RuneCountInString(password)
 	if passwordLength < MinPasswordLength || passwordLength > MaxPasswordLength {
 		return "", "", ErrInvalidPassword
 	}
 	return username, strings.ToLower(username), nil
+}
+
+func strongPassphrase(password string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(password))
+	first, _ := utf8.DecodeRuneInString(normalized)
+	return utf8.RuneCountInString(normalized) >= 15 &&
+		!strings.Contains(normalized, "password123") &&
+		!strings.Contains(normalized, "change-this") &&
+		strings.Trim(normalized, string(first)) != ""
 }
 
 func hashPassword(password string) (string, error) {

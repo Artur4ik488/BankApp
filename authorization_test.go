@@ -18,8 +18,8 @@ func TestAccountServiceEnforcesOwnershipAndAdminDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := service.DepositFor(ctx, otherUser, account.ID, 100); !errors.Is(err, ErrAccountNotFound) {
-		t.Fatalf("other user deposit: expected ErrAccountNotFound, got %v", err)
+	if _, err := service.CreditFor(ctx, otherUser, account.ID, 100); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("regular user credit: expected ErrForbidden, got %v", err)
 	}
 	stored, err := store.GetAccount(ctx, account.ID)
 	if err != nil {
@@ -31,8 +31,17 @@ func TestAccountServiceEnforcesOwnershipAndAdminDeletion(t *testing.T) {
 	if err := service.DeleteAccount(ctx, owner, account.ID); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("user delete: expected ErrForbidden, got %v", err)
 	}
-	if _, err := service.DepositFor(ctx, admin, account.ID, 100); err != nil {
-		t.Fatalf("admin deposit failed: %v", err)
+	if _, err := service.CreditFor(ctx, admin, account.ID, 100); err != nil {
+		t.Fatalf("admin credit failed: %v", err)
+	}
+	if _, err := service.WithdrawFor(ctx, admin, account.ID, 100); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("admin withdrawal: expected ErrForbidden, got %v", err)
+	}
+	if err := service.DeleteAccount(ctx, admin, account.ID); !errors.Is(err, ErrAccountHasBalance) {
+		t.Fatalf("funded account closure: expected ErrAccountHasBalance, got %v", err)
+	}
+	if _, err := service.WithdrawFor(ctx, owner, account.ID, 100); err != nil {
+		t.Fatal(err)
 	}
 	if err := service.DeleteAccount(ctx, admin, account.ID); err != nil {
 		t.Fatalf("admin delete failed: %v", err)

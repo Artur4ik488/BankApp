@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -31,9 +32,9 @@ func (service *AccountService) CreateAccountForUser(
 	userID int64,
 	owner string,
 ) (Account, error) {
-	owner = strings.TrimSpace(owner)
-	if owner == "" || utf8.RuneCountInString(owner) > MaxOwnerLength || strings.IndexFunc(owner, unicode.IsControl) >= 0 {
-		return Account{}, ErrInvalidOwner
+	owner, err := validateAccountName(owner)
+	if err != nil {
+		return Account{}, err
 	}
 
 	account := Account{
@@ -45,8 +46,18 @@ func (service *AccountService) CreateAccountForUser(
 	return service.store.CreateAccount(ctx, account)
 }
 
-func (service *AccountService) ClaimUnownedAccounts(ctx context.Context, userID int64) error {
-	return service.store.ClaimUnownedAccounts(ctx, userID)
+func validateAccountName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || utf8.RuneCountInString(name) > MaxOwnerLength || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return "", ErrInvalidOwner
+	}
+	return name, nil
+}
+func (service *AccountService) CreateCustomerAccount(ctx context.Context, actor User, name string) (Account, error) {
+	if actor.Role != RoleUser {
+		return Account{}, ErrForbidden
+	}
+	return service.CreateAccountForUser(ctx, actor.ID, name)
 }
 
 func (service *AccountService) Health(ctx context.Context) error {
@@ -58,10 +69,24 @@ func (service *AccountService) ListAccounts(ctx context.Context) ([]Account, err
 }
 
 func (service *AccountService) ListAccountsFor(ctx context.Context, actor User) ([]Account, error) {
-	if actor.IsAdmin() {
-		return service.store.ListAccounts(ctx)
+	if actor.Role != RoleUser {
+		return nil, ErrForbidden
 	}
 	return service.store.ListAccountsByUser(ctx, actor.ID)
+}
+
+func (service *AccountService) ListManagedAccounts(ctx context.Context, actor User) ([]Account, error) {
+	if !actor.IsAdmin() {
+		return nil, ErrForbidden
+	}
+	return service.store.ListAccounts(ctx)
+}
+
+func (service *AccountService) ListActivity(ctx context.Context, actor User) ([]AccountActivity, error) {
+	if actor.Role != RoleUser {
+		return nil, ErrForbidden
+	}
+	return service.store.ListActivity(ctx, actor.ID)
 }
 
 func (service *AccountService) GetAccount(
@@ -76,11 +101,14 @@ func (service *AccountService) GetAccountFor(
 	actor User,
 	accountID int,
 ) (Account, error) {
+	if actor.Role != RoleUser {
+		return Account{}, ErrForbidden
+	}
 	account, err := service.store.GetAccount(ctx, accountID)
 	if err != nil {
 		return Account{}, err
 	}
-	if !actor.IsAdmin() && account.UserID != actor.ID {
+	if account.UserID != actor.ID {
 		return Account{}, ErrAccountNotFound
 	}
 	return account, nil
@@ -97,14 +125,14 @@ func (service *AccountService) Deposit(
 	return service.store.Deposit(ctx, accountID, amount)
 }
 
-func (service *AccountService) DepositFor(
+func (service *AccountService) CreditFor(
 	ctx context.Context,
 	actor User,
 	accountID int,
 	amount Money,
 ) (Account, error) {
-	if _, err := service.GetAccountFor(ctx, actor, accountID); err != nil {
-		return Account{}, err
+	if !actor.IsAdmin() {
+		return Account{}, ErrForbidden
 	}
 	return service.Deposit(ctx, accountID, amount)
 }
@@ -152,9 +180,6 @@ func (service *AccountService) TransferFor(
 	fromAccountID, toAccountID int,
 	amount Money,
 ) (Account, Account, error) {
-	if fromAccountID == toAccountID {
-		return Account{}, Account{}, ErrSameAccount
-	}
 	if _, err := service.GetAccountFor(ctx, actor, fromAccountID); err != nil {
 		return Account{}, Account{}, err
 	}
@@ -173,4 +198,41 @@ func (service *AccountService) DeleteAccount(
 		return ErrForbidden
 	}
 	return service.store.DeleteAccount(ctx, accountID)
+}
+
+func (service *AccountService) RecipientAccountID(ctx context.Context, actor, recipient User) (int, error) {
+	if actor.Role != RoleUser {
+		return 0, ErrForbidden
+	}
+	if recipient.Role != RoleUser {
+		return 0, ErrRecipientNotFound
+	}
+	if actor.ID == recipient.ID {
+		return 0, ErrSelfRecipient
+	}
+	id, err := service.store.FirstAccountIDByUser(ctx, recipient.ID)
+	if errors.Is(err, ErrAccountNotFound) {
+		return 0, ErrRecipientNotFound
+	}
+	return id, err
+}
+
+func (service *AccountService) SendToRecipient(
+	ctx context.Context,
+	actor, recipient User,
+	fromAccountID int,
+	amount Money,
+) (Account, error) {
+	if amount <= 0 {
+		return Account{}, ErrInvalidAmount
+	}
+	if _, err := service.GetAccountFor(ctx, actor, fromAccountID); err != nil {
+		return Account{}, err
+	}
+	toAccountID, err := service.RecipientAccountID(ctx, actor, recipient)
+	if err != nil {
+		return Account{}, err
+	}
+	updated, _, err := service.Transfer(ctx, fromAccountID, toAccountID, amount)
+	return updated, err
 }

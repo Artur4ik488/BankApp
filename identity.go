@@ -13,10 +13,21 @@ const (
 )
 
 type User struct {
-	ID        int64     `json:"id"`
-	Username  string    `json:"username"`
+	ID       int64  `json:"id"`
+	Username string `json:"username"`
+	Profile
 	Role      Role      `json:"role"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+type Profile struct {
+	FirstName  string `json:"first_name"`
+	MiddleName string `json:"middle_name"`
+	LastName   string `json:"last_name"`
+}
+
+func (profile Profile) complete() bool {
+	return profile.FirstName != "" && profile.LastName != ""
 }
 
 func (user User) IsAdmin() bool {
@@ -31,4 +42,5 @@ type IdentityRepository interface {
 	GetUserBySession(ctx context.Context, tokenHash string, now time.Time) (User, error)
 	DeleteSession(ctx context.Context, tokenHash string) error
 	ListUsers(ctx context.Context) ([]User, error)
+	UpdateProfile(ctx context.Context, userID int64, profile Profile) error
 }

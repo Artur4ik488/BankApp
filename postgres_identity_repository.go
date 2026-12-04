@@ -54,7 +54,7 @@ func (repo *PostgresIdentityRepository) GetUserByUsernameKey(
 	var user User
 	var passwordHash string
 	const query = `
-		SELECT id, username, password_hash, role, created_at
+		SELECT id, username, password_hash, role, created_at, first_name, middle_name, last_name
 		FROM users
 		WHERE username_key = $1
 	`
@@ -64,6 +64,7 @@ func (repo *PostgresIdentityRepository) GetUserByUsernameKey(
 		&passwordHash,
 		&user.Role,
 		&user.CreatedAt,
+		&user.FirstName, &user.MiddleName, &user.LastName,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return User{}, "", ErrUserNotFound
@@ -80,13 +81,17 @@ func (repo *PostgresIdentityRepository) UpsertAdmin(
 ) (User, error) {
 	var user User
 	const query = `
-		INSERT INTO users (username, username_key, password_hash, role)
-		VALUES ($1, $2, $3, 'admin')
-		ON CONFLICT (username_key) DO UPDATE
-		SET username = EXCLUDED.username,
-			password_hash = EXCLUDED.password_hash,
-			role = 'admin'
-		RETURNING id, username, role, created_at
+		WITH admin AS (
+			INSERT INTO users (username, username_key, password_hash, role)
+			VALUES ($1, $2, $3, 'admin')
+			ON CONFLICT (username_key) DO UPDATE
+			SET username = EXCLUDED.username, password_hash = EXCLUDED.password_hash
+			WHERE users.role = 'admin'
+			RETURNING id, username, role, created_at
+		), revoked AS (
+			DELETE FROM sessions WHERE user_id IN (SELECT id FROM admin)
+		)
+		SELECT id, username, role, created_at FROM admin
 	`
 	err := repo.pool.QueryRow(ctx, query, username, usernameKey, passwordHash).Scan(
 		&user.ID,
@@ -94,6 +99,9 @@ func (repo *PostgresIdentityRepository) UpsertAdmin(
 		&user.Role,
 		&user.CreatedAt,
 	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return User{}, ErrUsernameTaken
+	}
 	if err != nil {
 		return User{}, err
 	}
@@ -124,7 +132,7 @@ func (repo *PostgresIdentityRepository) GetUserBySession(
 ) (User, error) {
 	var user User
 	const query = `
-		SELECT users.id, users.username, users.role, users.created_at
+		SELECT users.id, users.username, users.role, users.created_at, users.first_name, users.middle_name, users.last_name
 		FROM sessions
 		JOIN users ON users.id = sessions.user_id
 		WHERE sessions.token_hash = $1 AND sessions.expires_at > $2
@@ -134,6 +142,7 @@ func (repo *PostgresIdentityRepository) GetUserBySession(
 		&user.Username,
 		&user.Role,
 		&user.CreatedAt,
+		&user.FirstName, &user.MiddleName, &user.LastName,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return User{}, ErrUnauthenticated
@@ -151,7 +160,7 @@ func (repo *PostgresIdentityRepository) DeleteSession(ctx context.Context, token
 
 func (repo *PostgresIdentityRepository) ListUsers(ctx context.Context) ([]User, error) {
 	const query = `
-		SELECT id, username, role, created_at
+		SELECT id, username, role, created_at, first_name, middle_name, last_name
 		FROM users
 		ORDER BY id
 	`
@@ -164,7 +173,7 @@ func (repo *PostgresIdentityRepository) ListUsers(ctx context.Context) ([]User, 
 	users := make([]User, 0)
 	for rows.Next() {
 		var user User
-		if err := rows.Scan(&user.ID, &user.Username, &user.Role, &user.CreatedAt); err != nil {
+		if err := rows.Scan(&user.ID, &user.Username, &user.Role, &user.CreatedAt, &user.FirstName, &user.MiddleName, &user.LastName); err != nil {
 			return nil, err
 		}
 		users = append(users, user)
@@ -173,4 +182,14 @@ func (repo *PostgresIdentityRepository) ListUsers(ctx context.Context) ([]User, 
 		return nil, err
 	}
 	return users, nil
+}
+
+func (repo *PostgresIdentityRepository) UpdateProfile(ctx context.Context, userID int64, profile Profile) error {
+	result, err := repo.pool.Exec(ctx, `
+		UPDATE users SET first_name = $2, middle_name = $3, last_name = $4 WHERE id = $1
+	`, userID, profile.FirstName, profile.MiddleName, profile.LastName)
+	if err == nil && result.RowsAffected() == 0 {
+		return ErrUserNotFound
+	}
+	return err
 }

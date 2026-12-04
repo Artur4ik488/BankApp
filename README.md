@@ -19,13 +19,13 @@ set +a
 go run .
 ```
 
-Before the first run, replace `ADMIN_PASSWORD` in `.env` with a private password of at least 12 characters. `ADMIN_USERNAME` and `ADMIN_PASSWORD` bootstrap the administrator. New users created from the sign-up screen always receive the standard `user` role.
+To enable admin access, set `ADMIN_USERNAME` and `ADMIN_PASSWORD` in `.env`. Use a private passphrase of at least 15 characters. The same minimum applies to new customer registrations.
 
 BankApp builds its connection URL from `POSTGRES_DB`, `POSTGRES_USER`, and `POSTGRES_PASSWORD`. `POSTGRES_HOST` and `POSTGRES_PORT` default to `localhost` and `5433`. A standalone `DATABASE_URL` is also supported when those PostgreSQL variables are not set. Database migrations run automatically when the application starts, including for an existing BankApp database.
 
 The application listens on `127.0.0.1:8080` by default. Set `HOST` or `PORT` to override either value.
 
-On a fresh PostgreSQL data directory, Docker also runs the SQL files in `migrations/`. Open [http://localhost:8080](http://localhost:8080) after the application starts.
+Go applies the SQL files in `migrations/` on startup, for both new and existing databases. Open [http://localhost:8080](http://localhost:8080) after the application starts.
 
 For a quick temporary demo without Docker or PostgreSQL:
 
@@ -41,10 +41,14 @@ The in-memory mode resets all accounts when the application stops.
 - Registration and password login with PBKDF2-SHA256 password hashing
 - HTTP-only, same-site session cookies with server-side session storage
 - Create and list user-owned bank accounts
-- Deposit and withdraw money
-- Transfer money atomically between accounts
+- Withdraw from your own accounts and transfer between them
+- Find another user by their exact username and review the transfer before sending
+- Customer profiles with name and customer ID, a preferred receiving account, and saved transfer receipts
+- Retry-safe transfers backed by PostgreSQL
+- Recent activity for incoming and outgoing transfers, credits, and withdrawals
 - Server-enforced account ownership: users cannot access other users' accounts
-- Admin panel for reviewing users and deleting accounts
+- Admin panel for finding accounts by ID, renaming them, adding demo funds, and closing empty accounts
+- Persistent admin audit history and a list of recent server errors
 - JSON API with validation and structured errors
 - Graceful HTTP server shutdown
 - Embedded frontend: the Go binary serves all web assets
@@ -58,29 +62,51 @@ The in-memory mode resets all accounts when the application stops.
 | `POST` | `/api/auth/login` | Sign in and start a session |
 | `POST` | `/api/auth/logout` | End the current session |
 | `GET` | `/api/auth/me` | Get the signed-in user |
-| `GET` | `/api/accounts` | List owned accounts, or all accounts for an admin |
+| `PUT` | `/api/profile` | Save first, optional middle, and last names |
+| `GET/PUT` | `/api/receiving-account` | Read or set the preferred receiving account |
+| `GET` | `/api/accounts` | List customer-owned accounts |
 | `POST` | `/api/accounts` | Create an account owned by the signed-in user |
 | `GET` | `/api/accounts/{id}` | Get an authorized account |
-| `POST` | `/api/accounts/{id}/deposit` | Deposit money |
 | `POST` | `/api/accounts/{id}/withdraw` | Withdraw money |
-| `POST` | `/api/transfers` | Transfer between accounts |
-| `DELETE` | `/api/accounts/{id}` | Delete an account (admin only) |
+| `GET` | `/api/activity` | List the signed-in customer’s latest 50 balance changes |
+| `POST` | `/api/transfers` | Transfer between your own accounts |
+| `GET` | `/api/recipients/{username}` | Check whether a username can receive money |
+| `POST` | `/api/transfers/recipient` | Send from an owned account to another user |
+| `GET` | `/api/transfers/receipts/{reference}` | Retrieve a receipt as its sender |
 | `GET` | `/api/admin/users` | List registered users (admin only) |
+| `GET` | `/api/admin/accounts` | List all accounts (admin only) |
+| `DELETE` | `/api/admin/accounts/{id}` | Close an empty account (admin only) |
+| `PATCH` | `/api/admin/accounts/{id}` | Rename an account (admin only) |
+| `POST` | `/api/admin/accounts/{id}/credit` | Add demo funds to an account (admin only) |
+| `GET` | `/api/admin/audit` | View recent applied and rejected management actions |
+| `GET` | `/api/admin/errors` | View recent HTTP 5xx errors since this process started |
 
 API amounts are integer cents. For example, `2500` represents `$25.00`.
+
+To try a transfer between your own accounts, sign in as a regular customer and create two accounts. Sign in as an admin and use **Admin panel → Add balance** to fund one. Sign back in as the customer, select **Transfer → My accounts**, and choose the funded account as the source.
+
+To send to someone else, choose **Another user** and enter the recipient’s exact username. The recipient needs a first and last name in **Overview → Customer profile** and at least one bank account. Customers can choose a preferred receiving account in **Accounts**. Until they choose one, BankApp uses their oldest active account. Review shows the username, self-reported name, customer ID, and receiving account ID.
+
+Both transfer endpoints require an `Idempotency-Key` header of 16–80 characters (letters, digits, hyphens, or underscores). Generate one per transfer and reuse it with the original body when retrying. The username transfer body also includes the reviewed `recipient_id`, `to_account_id`, and `reviewed_name` from the lookup. A retry of a committed transfer returns the same receipt. An identical key with different transfer details returns HTTP 409.
+
+Activity is recorded for new balance changes from this version onwards. PostgreSQL saves both sides of a transfer in the same transaction as the balance changes.
+
+Admin credit, rename, and close requests require a `reason`. Closing also requires `confirm_account_id` to match the URL ID. Changes apply only through these actions. Recent server errors show the route, HTTP status, and time.
 
 ## Authorization model
 
 - Passwords are never stored directly. BankApp stores salted PBKDF2-SHA256 hashes.
 - Authentication uses a random session token in an HTTP-only, `SameSite=Strict` cookie; only the token hash is stored server-side.
-- A standard user can list and manage only accounts where `user_id` matches their authenticated identity. Requests for another user's account return `404`.
-- Administrators can list all users and accounts, operate on all accounts, and delete accounts. The public registration endpoint cannot create an administrator.
-- The configured administrator claims legacy accounts created before ownership was added. Without admin environment variables, registration still works but the admin panel is unavailable.
+- New usernames use letters A–Z, digits, underscores, and hyphens. The database enforces uniqueness regardless of case. Profile names are separate and may be shared by multiple customers.
+- Login and registration requests are rate limited. Set `BANKAPP_SECURE_COOKIES=true` when serving the app through an HTTPS proxy.
+- A standard user can list and manage their own accounts. Username lookup reveals only the recipient’s username, and a cross-user transfer returns the updated sender account and the recipient’s username.
+- Administrators have a management-only session. They can view users and accounts, credit demo funds, and close empty accounts. Customer sessions handle account creation, transfers, and withdrawals.
+- Accounts created before ownership was added remain visible in the admin inventory. New registrations receive the customer role.
 
 ## Troubleshooting
 
 - **Port already in use:** stop the previous BankApp process with `Ctrl+C`, or run `PORT=8081 go run .`.
-- **Database authentication failed:** update `POSTGRES_PASSWORD` in `.env`. Existing PostgreSQL data directories keep the password used when they were first created.
+- **Database authentication failed:** use the password currently set on the PostgreSQL role. Updating `POSTGRES_PASSWORD` in `.env` does not reset a role in an existing data directory.
 - **Database is unavailable:** run `docker compose up -d --wait` and confirm that `docker compose ps` reports PostgreSQL as healthy.
 - **Temporary demo:** run `BANKAPP_STORE=memory go run .` to use BankApp without PostgreSQL. Data is cleared when the process stops.
 

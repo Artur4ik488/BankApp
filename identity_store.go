@@ -86,10 +86,17 @@ func (store *IdentityStore) UpsertAdmin(
 	defer store.mu.Unlock()
 	if userID, exists := store.userIDByKey[usernameKey]; exists {
 		identity := store.users[userID]
+		if !identity.user.IsAdmin() {
+			return User{}, ErrUsernameTaken
+		}
 		identity.user.Username = username
-		identity.user.Role = RoleAdmin
 		identity.passwordHash = passwordHash
 		store.users[userID] = identity
+		for token, session := range store.sessions {
+			if session.userID == userID {
+				delete(store.sessions, token)
+			}
+		}
 		return identity.user, nil
 	}
 
@@ -161,4 +168,19 @@ func (store *IdentityStore) ListUsers(ctx context.Context) ([]User, error) {
 	}
 	sort.Slice(users, func(i, j int) bool { return users[i].ID < users[j].ID })
 	return users, nil
+}
+
+func (store *IdentityStore) UpdateProfile(ctx context.Context, userID int64, profile Profile) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	identity, found := store.users[userID]
+	if !found {
+		return ErrUserNotFound
+	}
+	identity.user.Profile = profile
+	store.users[userID] = identity
+	return nil
 }

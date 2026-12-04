@@ -66,9 +66,6 @@ func run(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("bootstrap admin: %w", err)
 		}
-		if err := service.ClaimUnownedAccounts(ctx, admin.ID); err != nil {
-			return fmt.Errorf("assign legacy accounts to admin: %w", err)
-		}
 		slog.Info("admin account is configured", "username", admin.Username)
 	} else {
 		slog.Warn("admin account is not configured; set ADMIN_USERNAME and ADMIN_PASSWORD to enable admin access")
