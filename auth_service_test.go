@@ -34,7 +34,7 @@ func TestPasswordHashRoundTripUsesRandomSalt(t *testing.T) {
 
 func TestAuthServiceRegistersAndAuthenticatesSession(t *testing.T) {
 	service := NewAuthService(NewIdentityStore())
-	user, token, err := service.Register(context.Background(), "Arthur", "correct-horse-battery")
+	user, token, err := service.Register(context.Background(), "Arthur", "orbit café lantern")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,6 +47,9 @@ func TestAuthServiceRegistersAndAuthenticatesSession(t *testing.T) {
 	}
 	if authenticated.ID != user.ID {
 		t.Fatalf("authenticated user %d, want %d", authenticated.ID, user.ID)
+	}
+	if loggedIn, _, err := service.Login(context.Background(), "ARTHUR", "orbit café lantern"); err != nil || loggedIn.ID != user.ID {
+		t.Fatalf("sign in with a Unicode passphrase: user=%+v error=%v", loggedIn, err)
 	}
 	if err := service.Logout(context.Background(), token); err != nil {
 		t.Fatal(err)
@@ -80,7 +83,12 @@ func TestAuthServiceValidatesRegistration(t *testing.T) {
 	}{
 		{username: "a", password: "correct-horse-battery", want: ErrInvalidUsername},
 		{username: "not allowed", password: "correct-horse-battery", want: ErrInvalidUsername},
-		{username: "arthur", password: "short", want: ErrInvalidPassword},
+		{username: "arthur", password: strings.Repeat("x", MinPasswordLength-1), want: ErrInvalidPassword},
+		{username: "arthur", password: strings.Repeat("界", MaxPasswordLength+1), want: ErrInvalidPassword},
+		{username: "arthur", password: " orbit cafe lantern", want: ErrPasswordWhitespace},
+		{username: "arthur", password: "orbit cafe lantern ", want: ErrPasswordWhitespace},
+		{username: "arthur", password: "orbit\tcafe lantern", want: ErrPasswordWhitespace},
+		{username: "arthur", password: strings.Repeat("x", MinPasswordLength), want: ErrWeakPassword},
 	}
 	for _, test := range tests {
 		if _, _, err := service.Register(context.Background(), test.username, test.password); !errors.Is(err, test.want) {

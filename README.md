@@ -19,7 +19,7 @@ set +a
 go run .
 ```
 
-To enable admin access, set `ADMIN_USERNAME` and `ADMIN_PASSWORD` in `.env`. Use a private passphrase of at least 15 characters. The same minimum applies to new customer registrations.
+To enable admin access, set `ADMIN_USERNAME` and `ADMIN_PASSWORD` in `.env`. New passwords use 15–128 characters, and spaces between words are allowed. The customer signup form asks you to confirm your password. Use the eye button to check either entry.
 
 BankApp builds its connection URL from `POSTGRES_DB`, `POSTGRES_USER`, and `POSTGRES_PASSWORD`. `POSTGRES_HOST` and `POSTGRES_PORT` default to `localhost` and `5433`. A standalone `DATABASE_URL` is also supported when those PostgreSQL variables are not set. Database migrations run automatically when the application starts, including for an existing BankApp database.
 
@@ -33,7 +33,7 @@ For a quick temporary demo without Docker or PostgreSQL:
 BANKAPP_STORE=memory go run .
 ```
 
-The in-memory mode resets all accounts when the application stops.
+The in-memory mode clears users and bank accounts when the application stops.
 
 ## Features
 
@@ -48,6 +48,7 @@ The in-memory mode resets all accounts when the application stops.
 - Recent activity for incoming and outgoing transfers, credits, and withdrawals
 - Server-enforced account ownership: users cannot access other users' accounts
 - Admin panel for finding accounts by ID, renaming them, adding demo funds, and closing empty accounts
+- Admin user directory with search by username, name, or user ID. Customers appear as soon as they register, including those with no bank accounts.
 - Persistent admin audit history and a list of recent server errors
 - JSON API with validation and structured errors
 - Graceful HTTP server shutdown
@@ -105,6 +106,7 @@ Admin credit, rename, and close requests require a `reason`. Closing also requir
 
 ## Troubleshooting
 
+- **Testing signup and admin access together:** keep the admin panel open and register the customer in a private window or another browser profile. Tabs in the same profile share a session. The **Registered users** list refreshes automatically while the admin panel is visible, and **Refresh users** updates it on demand.
 - **Port already in use:** stop the previous BankApp process with `Ctrl+C`, or run `PORT=8081 go run .`.
 - **Database authentication failed:** use the password currently set on the PostgreSQL role. Updating `POSTGRES_PASSWORD` in `.env` does not reset a role in an existing data directory.
 - **Database is unavailable:** run `docker compose up -d --wait` and confirm that `docker compose ps` reports PostgreSQL as healthy.

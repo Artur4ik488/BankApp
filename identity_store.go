@@ -47,6 +47,32 @@ func (store *IdentityStore) CreateUser(
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	return store.createUser(username, usernameKey, passwordHash, role)
+}
+
+func (store *IdentityStore) RegisterUser(
+	ctx context.Context,
+	username, usernameKey, passwordHash, tokenHash string,
+	expiresAt time.Time,
+) (User, error) {
+	if err := ctx.Err(); err != nil {
+		return User{}, err
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if _, exists := store.sessions[tokenHash]; exists {
+		return User{}, errSessionTokenConflict
+	}
+	user, err := store.createUser(username, usernameKey, passwordHash, RoleUser)
+	if err != nil {
+		return User{}, err
+	}
+	store.sessions[tokenHash] = storedSession{userID: user.ID, expiresAt: expiresAt}
+	return user, nil
+}
+
+// createUser expects the store lock to be held.
+func (store *IdentityStore) createUser(username, usernameKey, passwordHash string, role Role) (User, error) {
 	if _, exists := store.userIDByKey[usernameKey]; exists {
 		return User{}, ErrUsernameTaken
 	}
@@ -120,6 +146,9 @@ func (store *IdentityStore) CreateSession(
 	defer store.mu.Unlock()
 	if _, exists := store.users[userID]; !exists {
 		return ErrUserNotFound
+	}
+	if _, exists := store.sessions[tokenHash]; exists {
+		return errSessionTokenConflict
 	}
 	store.sessions[tokenHash] = storedSession{userID: userID, expiresAt: expiresAt}
 	return nil

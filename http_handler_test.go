@@ -300,7 +300,18 @@ func TestHTTPRequiresAuthentication(t *testing.T) {
 }
 
 func TestHTTPRegisterLoginAndLogout(t *testing.T) {
-	handler := NewHTTPHandler(NewAccountService(NewAccountStore()), NewAuthService(NewIdentityStore()))
+	identities := NewIdentityStore()
+	handler := NewHTTPHandler(NewAccountService(NewAccountStore()), NewAuthService(identities))
+	admin, adminCookie := addHTTPTestUser(t, identities, "admin", RoleAdmin)
+	adminHandler := withCookie(handler, adminCookie)
+	var registrationError struct {
+		Error struct{ Code string }
+	}
+	doJSONRequest(t, handler, http.MethodPost, "/api/auth/register",
+		map[string]string{"username": "arthur", "password": "short"}, http.StatusBadRequest, &registrationError)
+	if registrationError.Error.Code != "invalid_password" {
+		t.Fatalf("expected invalid_password, got %q", registrationError.Error.Code)
+	}
 	registerRequest := httptest.NewRequest(http.MethodPost, "/api/auth/register", strings.NewReader(`{"username":"arthur","password":"correct-horse-battery"}`))
 	registerRequest.Header.Set("Content-Type", "application/json")
 	registerResponse := httptest.NewRecorder()
@@ -315,6 +326,12 @@ func TestHTTPRegisterLoginAndLogout(t *testing.T) {
 	if strings.Contains(registerResponse.Body.String(), "correct-horse-battery") {
 		t.Fatal("registration response exposed the password")
 	}
+	var directory []User
+	doJSONRequest(t, adminHandler, http.MethodGet, "/api/admin/users", nil, http.StatusOK, &directory)
+	if len(directory) != 2 || directory[0].ID != admin.ID || directory[1].Username != "arthur" || directory[1].Role != RoleUser {
+		t.Fatalf("expected the new customer without any bank accounts in the admin directory, got %+v", directory)
+	}
+	doJSONRequest(t, withCookie(handler, cookies[0]), http.MethodGet, "/api/admin/users", nil, http.StatusForbidden, nil)
 
 	logoutRequest := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
 	logoutRequest.AddCookie(cookies[0])

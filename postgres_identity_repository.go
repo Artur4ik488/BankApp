@@ -20,18 +20,26 @@ func NewPostgresIdentityRepository(pool *pgxpool.Pool) *PostgresIdentityReposito
 	return &PostgresIdentityRepository{pool: pool}
 }
 
-func (repo *PostgresIdentityRepository) CreateUser(
+func (repo *PostgresIdentityRepository) RegisterUser(
 	ctx context.Context,
-	username, usernameKey, passwordHash string,
-	role Role,
+	username, usernameKey, passwordHash, tokenHash string,
+	expiresAt time.Time,
 ) (User, error) {
 	var user User
 	const query = `
-		INSERT INTO users (username, username_key, password_hash, role)
-		VALUES ($1, $2, $3, $4)
-		RETURNING id, username, role, created_at
+		WITH deleted AS (
+			DELETE FROM sessions WHERE expires_at <= NOW()
+		), registered AS (
+			INSERT INTO users (username, username_key, password_hash, role)
+			VALUES ($1, $2, $3, 'user')
+			RETURNING id, username, role, created_at
+		), signed_in AS (
+			INSERT INTO sessions (token_hash, user_id, expires_at)
+			SELECT $4, id, $5 FROM registered
+		)
+		SELECT id, username, role, created_at FROM registered
 	`
-	err := repo.pool.QueryRow(ctx, query, username, usernameKey, passwordHash, role).Scan(
+	err := repo.pool.QueryRow(ctx, query, username, usernameKey, passwordHash, tokenHash, expiresAt).Scan(
 		&user.ID,
 		&user.Username,
 		&user.Role,
@@ -39,7 +47,12 @@ func (repo *PostgresIdentityRepository) CreateUser(
 	)
 	var postgresError *pgconn.PgError
 	if errors.As(err, &postgresError) && postgresError.Code == "23505" {
-		return User{}, ErrUsernameTaken
+		switch postgresError.ConstraintName {
+		case "users_username_key_key":
+			return User{}, ErrUsernameTaken
+		case "sessions_pkey":
+			return User{}, errSessionTokenConflict
+		}
 	}
 	if err != nil {
 		return User{}, err

@@ -259,6 +259,7 @@ h2 {
 .button:focus-visible,
 .text-button:focus-visible,
 .icon-button:focus-visible,
+.password-toggle:focus-visible,
 .swap-button:focus-visible {
   outline: 3px solid rgba(157, 140, 255, 0.35);
   outline-offset: 2px;
@@ -1416,6 +1417,48 @@ a.button {
   height: 52px;
 }
 
+.password-field {
+  display: grid;
+  gap: 8px;
+}
+
+.password-control {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 48px;
+  gap: 6px;
+}
+
+.password-toggle {
+  display: grid;
+  place-items: center;
+  color: #244b7a;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  cursor: pointer;
+}
+
+.password-toggle:hover {
+  background: var(--lime);
+}
+
+.password-toggle svg {
+  fill: none;
+}
+
+.password-toggle:not([data-visible="true"]) .eye-slash {
+  display: none;
+}
+
+.auth-form input[aria-invalid="true"] {
+  border-color: #aa322c;
+}
+
+.auth-feedback {
+  color: #922b25;
+  font-size: 0.875rem;
+}
+
 .educational-note {
   color: var(--muted);
   font-size: 0.7rem;
@@ -1486,91 +1529,47 @@ a.button {
   background: #b34e3d;
 }
 
-.admin-panel {
-  margin-top: 20px;
-  background: #202a25;
-  color: #f8faf5;
-}
-
-.admin-panel-heading {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 24px;
-}
-
-.admin-panel-heading > div > p:last-child {
-  margin: 10px 0 0;
-  color: #929e96;
-  font-size: 0.77rem;
-}
-
-.admin-panel .eyebrow {
-  color: var(--lime);
-}
-
-.role-badge,
 .table-role {
   padding: 7px 10px;
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   font-size: 0.64rem;
   font-weight: 850;
   letter-spacing: 0.05em;
   text-transform: uppercase;
+  white-space: nowrap;
 }
 
-.role-badge,
 .table-role.admin {
-  color: var(--ink);
+  color: #244b7a;
   background: var(--lime);
 }
 
 .table-role.user {
-  color: #b7c1ba;
-  background: rgba(255, 255, 255, 0.08);
+  color: var(--muted);
+  background: var(--paper);
 }
 
-.admin-stats {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 10px;
-  margin: 25px 0;
-}
-
-.admin-stats > div {
-  display: grid;
-  gap: 7px;
-  padding: 15px;
-  background: rgba(255, 255, 255, 0.055);
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  border-radius: 15px;
-}
-
-.admin-stats span {
-  color: #89958d;
-  font-size: 0.65rem;
-}
-
-.admin-stats strong {
-  font-size: 1.05rem;
+.directory-count {
+  color: var(--muted);
+  font-weight: 500;
 }
 
 .user-table-wrap {
   overflow-x: auto;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
 }
 
 .user-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 0.73rem;
+  font-size: 0.875rem;
 }
 
 .user-table th,
 .user-table td {
   padding: 13px 15px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  border-bottom: 1px solid var(--line);
   text-align: left;
 }
 
@@ -1579,35 +1578,21 @@ a.button {
 }
 
 .user-table th {
-  color: #7f8c84;
-  background: rgba(255, 255, 255, 0.035);
-  font-size: 0.61rem;
+  color: var(--muted);
+  background: var(--paper);
+  font-size: 0.75rem;
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
 
 .table-user {
-  display: inline-flex;
-  align-items: center;
-  gap: 9px;
-}
-
-.table-user b {
   display: grid;
-  width: 30px;
-  height: 30px;
-  place-items: center;
-  color: var(--ink);
-  background: var(--mint);
-  border-radius: 9px;
-  font-size: 0.62rem;
+  gap: 3px;
+  overflow-wrap: anywhere;
 }
 
-.admin-footnote {
-  margin: 16px 0 0;
-  color: #7f8c84;
-  font-size: 0.67rem;
-  line-height: 1.55;
+.table-user small {
+  color: var(--muted);
 }
 
 .danger-modal {
@@ -1668,21 +1653,6 @@ a.button {
   }
 }
 
-@media (max-width: 780px) {
-  .admin-panel {
-    margin-top: 12px;
-  }
-
-  .admin-stats {
-    grid-template-columns: 1fr;
-  }
-
-  .admin-panel-heading {
-    align-items: flex-start;
-    flex-direction: column;
-  }
-}
-
 @media (max-width: 520px) {
   .auth-brand-panel {
     min-height: 37vh;
@@ -1720,10 +1690,6 @@ a.button {
 .auth-pitch h1 {
   font-size: clamp(2.4rem, 5vw, 4.2rem);
   letter-spacing: -0.035em;
-}
-
-.admin-panel {
-  background: #172d48;
 }
 
 .auth-card,

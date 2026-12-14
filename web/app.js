@@ -17,6 +17,9 @@ const state = {
 const MAX_MONEY_CENTS = 9_000_000_000_000_000n;
 const API_TIMEOUT_MS = 10_000;
 let dashboardRequest = 0;
+let adminUsersRequest = null;
+let adminUsersLoaded = false;
+let adminAccountsLoaded = false;
 let recipientRequest = 0;
 let activityRequest = 0;
 
@@ -26,6 +29,9 @@ const elements = {
   authForm: document.querySelector("#auth-form"),
   authUsername: document.querySelector("#auth-username"),
   authPassword: document.querySelector("#auth-password"),
+  authConfirm: document.querySelector("#auth-confirm"),
+  authConfirmField: document.querySelector("#auth-confirm-field"),
+  authFeedback: document.querySelector("#auth-feedback"),
   authSubmit: document.querySelector("#auth-submit"),
   authTitle: document.querySelector("#auth-title"),
   authDescription: document.querySelector("#auth-description"),
@@ -81,7 +87,9 @@ const elements = {
   activityList: document.querySelector("#activity-list"),
   adminUserList: document.querySelector("#admin-user-list"),
   adminUserCount: document.querySelector("#admin-user-count"),
-  adminAccountCount: document.querySelector("#admin-account-count"),
+  adminUserFilter: document.querySelector("#admin-user-filter"),
+  adminUsersFeedback: document.querySelector("#admin-users-feedback"),
+  refreshAdminUsers: document.querySelector("#refresh-admin-users"),
   adminAccountList: document.querySelector("#admin-account-list"),
   adminFilter: document.querySelector("#admin-account-filter"),
   toastRegion: document.querySelector("#toast-region"),
@@ -95,6 +103,7 @@ const elements = {
 };
 
 const currency = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+const passwordToggles = document.querySelectorAll("[data-password-toggle]");
 
 function formatMoney(cents) {
   const exact = BigInt(cents);
@@ -156,6 +165,10 @@ async function api(path, options = {}) {
 }
 
 function setAuthMode(mode) {
+  if (state.authMode !== mode) {
+    clearAuthFeedback();
+    clearAuthPasswords();
+  }
   state.authMode = mode;
   const registering = mode === "register";
   elements.loginTab.classList.toggle("active", !registering);
@@ -164,16 +177,47 @@ function setAuthMode(mode) {
   elements.registerTab.setAttribute("aria-selected", String(registering));
   elements.authTitle.textContent = registering ? "Create your user" : "Sign in to BankApp";
   elements.authDescription.textContent = registering
-    ? "Choose a unique username and a passphrase with at least 15 characters."
+    ? "Choose a unique username with 3–32 letters (A–Z), digits, underscores, or hyphens."
     : "Use your username and password to open your dashboard.";
-  elements.authHint.textContent = registering
-    ? "New registrations always receive standard user access."
-    : "Admin access is configured by the server owner.";
+  elements.authHint.hidden = !registering;
+  elements.authConfirmField.hidden = !registering;
+  elements.authConfirm.disabled = !registering;
   elements.authSubmit.textContent = registering ? "Create user" : "Sign in";
   elements.authPassword.autocomplete = registering ? "new-password" : "current-password";
-  elements.authPassword.minLength = registering ? 15 : 0;
-  elements.authUsername.pattern = registering ? "[A-Za-z0-9_\\-]{3,32}" : ".*";
-  elements.authUsername.maxLength = registering ? 32 : 64;
+  if (registering) elements.authPassword.setAttribute("aria-describedby", "auth-hint");
+  else elements.authPassword.removeAttribute("aria-describedby");
+}
+
+function setPasswordVisibility(button, visible) {
+  const field = document.getElementById(button.getAttribute("aria-controls"));
+  const action = `${visible ? "Hide" : "Show"} ${button.dataset.passwordToggle}`;
+  field.type = visible ? "text" : "password";
+  button.dataset.visible = String(visible);
+  button.setAttribute("aria-label", action);
+  button.title = action;
+}
+
+function clearAuthPasswords() {
+  elements.authPassword.value = "";
+  elements.authConfirm.value = "";
+  for (const button of passwordToggles) setPasswordVisibility(button, false);
+}
+
+function clearAuthFeedback() {
+  elements.authFeedback.textContent = "";
+  for (const field of elements.authForm.querySelectorAll("[aria-invalid]")) {
+    field.removeAttribute("aria-invalid");
+    field.removeAttribute("aria-errormessage");
+  }
+}
+
+function showAuthError(message, field) {
+  elements.authFeedback.textContent = message;
+  if (field) {
+    field.setAttribute("aria-invalid", "true");
+    field.setAttribute("aria-errormessage", "auth-feedback");
+    field.focus();
+  }
 }
 
 function showAuth() {
@@ -184,14 +228,21 @@ function showAuth() {
   state.pendingTransfer = null;
   state.unconfirmedTransfer = null;
   state.receivingAccountID = 0;
+  adminUsersLoaded = false;
+  adminAccountsLoaded = false;
   resetRecipient();
   elements.transferForm.reset();
   elements.adminFilter.value = "";
+  elements.adminUserFilter.value = "";
+  elements.adminUsersFeedback.textContent = "";
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
   elements.appShell.hidden = true;
   elements.authScreen.hidden = false;
   document.title = "Sign in · BankApp";
-  elements.authPassword.value = "";
+  elements.authForm.reset();
+  clearAuthFeedback();
+  clearAuthPasswords();
+  setAuthMode("login");
   requestAnimationFrame(() => elements.authUsername.focus());
 }
 
@@ -213,7 +264,10 @@ async function showApp(user) {
   renderDashboard();
   renderActivity();
   renderProfile();
-  if (admin) void loadAdminLogs();
+  if (admin) {
+    void loadAdminUsers();
+    void loadAdminLogs();
+  }
   if (page === "activity") await loadActivity();
   else await loadDashboard();
 }
@@ -261,27 +315,62 @@ async function loadDashboard({ quiet = false } = {}) {
   if (!quiet) elements.dashboardFeedback.textContent = "Loading accounts…";
   try {
     const admin = user.role === "admin";
-    const [accounts, secondary] = await Promise.all(admin
-      ? [api("/api/admin/accounts"), api("/api/admin/users")]
-      : [api("/api/accounts"), api("/api/receiving-account")]);
+    const [accounts, receiving] = await Promise.all([
+      api(admin ? "/api/admin/accounts" : "/api/accounts"),
+      admin ? null : api("/api/receiving-account"),
+    ]);
     if (request !== dashboardRequest || user !== state.user) return;
     state.accounts = accounts;
-    state.users = admin ? secondary : [];
-    state.receivingAccountID = admin ? 0 : secondary.account_id;
+    if (admin) adminAccountsLoaded = true;
+    else state.receivingAccountID = receiving.account_id;
     elements.dashboardFeedback.textContent = "";
     setConnection(true);
     renderDashboard();
   } catch (error) {
     if (request !== dashboardRequest || user !== state.user) return;
-    if (handleExpiredSession(error, user)) return;
+    if (adminSessionChanged(error, user) || handleExpiredSession(error, user)) return;
     setConnection(false);
     elements.dashboardFeedback.textContent = `Could not refresh accounts. ${error.message}`;
   }
 }
 
+function adminSessionChanged(error, user) {
+  if (state.user !== user || user.role !== "admin" || error.status !== 403) return false;
+  showAuth();
+  showAuthError("This browser switched to a customer session. Sign in as an administrator to continue.");
+  return true;
+}
+
+async function loadAdminUsers() {
+  const user = state.user;
+  if (user?.role !== "admin" || adminUsersRequest === user) return;
+  adminUsersRequest = user;
+  elements.refreshAdminUsers.disabled = true;
+  if (!adminUsersLoaded) elements.adminUsersFeedback.textContent = "Loading registered users…";
+  try {
+    const users = await api("/api/admin/users");
+    if (user !== state.user) return;
+    elements.adminUsersFeedback.textContent = "";
+    if (adminUsersLoaded && JSON.stringify(users) === JSON.stringify(state.users)) return;
+    state.users = users;
+    adminUsersLoaded = true;
+    renderAdminUsers();
+    if (adminAccountsLoaded) renderAdminAccounts();
+  } catch (error) {
+    if (adminSessionChanged(error, user) || handleExpiredSession(error, user)) return;
+    elements.adminUsersFeedback.textContent = `Could not refresh registered users. ${error.message}`;
+  } finally {
+    if (adminUsersRequest === user) {
+      adminUsersRequest = null;
+      elements.refreshAdminUsers.disabled = false;
+    }
+  }
+}
+
 function renderDashboard() {
   if (state.user.role === "admin") {
-    renderAdminPanel();
+    renderAdminAccounts();
+    renderAdminUsers();
     return;
   }
   const accounts = ownAccounts();
@@ -362,6 +451,10 @@ function fillAccountSelect(select, accounts) {
 }
 
 function renderAdminAccounts() {
+  if (!adminAccountsLoaded) {
+    elements.adminAccountList.replaceChildren();
+    return;
+  }
   const query = elements.adminFilter.value.trim().toLowerCase().replace(/^[@#]/, "");
   const accounts = state.accounts.filter((account) => {
     if (/^\d+$/.test(query)) return String(account.id) === query;
@@ -377,15 +470,32 @@ function renderAdminAccounts() {
   )).join("") || '<p class="form-hint">No matching accounts.</p>';
 }
 
-function renderAdminPanel() {
-  renderAdminAccounts();
-  elements.adminUserCount.textContent = state.users.length;
-  elements.adminAccountCount.textContent = state.accounts.length;
-  elements.adminUserList.innerHTML = state.users.map((user) => {
-    const accountCount = state.accounts.filter((account) => account.user_id === user.id).length;
+function renderAdminUsers() {
+  elements.adminUserCount.textContent = adminUsersLoaded ? `(${state.users.length})` : "";
+  if (!adminUsersLoaded) {
+    elements.adminUserList.replaceChildren();
+    return;
+  }
+  const query = elements.adminUserFilter.value.trim().toLowerCase();
+  const nameOf = (user) => [user.first_name, user.middle_name, user.last_name].filter(Boolean).join(" ");
+  const matches = state.users.filter((user) => {
+    if (query.startsWith("#")) return String(user.id) === query.slice(1);
+    if (query.startsWith("@")) return user.username.toLowerCase().includes(query.slice(1));
+    return String(user.id) === query || [user.username, nameOf(user)].some((value) => value.toLowerCase().includes(query));
+  }).reverse();
+  const accountCounts = new Map();
+  for (const account of state.accounts) accountCounts.set(account.user_id, (accountCounts.get(account.user_id) || 0) + 1);
+  elements.adminUserList.innerHTML = matches.map((user) => {
     const joined = new Date(user.created_at).toLocaleDateString([], { year: "numeric", month: "short", day: "numeric" });
-    return `<tr><td><span class="table-user"><b>${escapeHTML(initials(user.username))}</b><strong>${escapeHTML(user.username)}</strong></span></td><td><span class="table-role ${user.role}">${escapeHTML(user.role)}</span></td><td>${escapeHTML(joined)}</td><td>${accountCount}</td></tr>`;
-  }).join("");
+    const name = nameOf(user);
+    const role = user.role === "admin" ? "Administrator" : "Customer";
+    const count = adminAccountsLoaded ? (accountCounts.get(user.id) || 0) : "—";
+    return `<tr>
+      <td><span class="table-user"><strong>@${escapeHTML(user.username)}</strong><small>${name ? `${escapeHTML(name)} · ` : ""}#${user.id}</small></span></td>
+      <td><span class="table-role ${user.role === "admin" ? "admin" : "user"}">${role}</span></td>
+      <td>${escapeHTML(joined)}</td><td>${count}</td>
+    </tr>`;
+  }).join("") || `<tr><td colspan="4">${query ? "No users match your search." : "No registered users yet."}</td></tr>`;
 }
 
 function openCreateDialog() {
@@ -605,20 +715,49 @@ async function findRecipient() {
 
 elements.loginTab.addEventListener("click", () => setAuthMode("login"));
 elements.registerTab.addEventListener("click", () => setAuthMode("register"));
+elements.authForm.addEventListener("input", clearAuthFeedback);
+for (const button of passwordToggles) {
+  button.addEventListener("click", () => setPasswordVisibility(button, button.dataset.visible !== "true"));
+}
 elements.authForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (elements.authSubmit.disabled) return;
+  clearAuthFeedback();
   const mode = state.authMode;
+  const username = elements.authUsername.value.trim();
+  const password = elements.authPassword.value;
+  if (!username) return showAuthError("Enter your username.", elements.authUsername);
+  if (!password) return showAuthError("Enter your password.", elements.authPassword);
+  if (mode === "register") {
+    if (!/^[A-Za-z0-9_-]{3,32}$/.test(username)) {
+      return showAuthError("Use 3–32 letters (A–Z), digits, underscores, or hyphens.", elements.authUsername);
+    }
+    const length = [...password].length;
+    if (length < 15 || length > 128) {
+      return showAuthError("Use 15–128 characters for your password.", elements.authPassword);
+    }
+    if (password !== elements.authConfirm.value) {
+      return showAuthError("Enter the same password in both fields.", elements.authConfirm);
+    }
+  }
   elements.loginTab.disabled = true;
   elements.registerTab.disabled = true;
   setBusy(elements.authSubmit, true, mode === "register" ? "Creating…" : "Signing in…");
   try {
-    const payload = await api(`/api/auth/${mode}`, { method: "POST", body: JSON.stringify({ username: elements.authUsername.value.trim(), password: elements.authPassword.value }) });
+    const payload = await api(`/api/auth/${mode}`, { method: "POST", body: JSON.stringify({ username, password }) });
     elements.authForm.reset();
+    clearAuthFeedback();
+    clearAuthPasswords();
     await showApp(payload.user);
     if (state.user === payload.user) showToast(mode === "register" ? "User created" : "Welcome back", `Signed in as ${payload.user.username}.`);
   } catch (error) {
-    showToast(mode === "register" ? "Could not create user" : "Sign in failed", error.message, true);
+    const errorFields = {
+      invalid_username: elements.authUsername,
+      username_taken: elements.authUsername,
+      invalid_password: elements.authPassword,
+      authentication_required: elements.authPassword,
+    };
+    showAuthError(error.message, errorFields[error.code]);
   } finally {
     elements.loginTab.disabled = false;
     elements.registerTab.disabled = false;
@@ -658,11 +797,16 @@ document.querySelector("#open-create-account").addEventListener("click", openCre
 document.querySelector("#refresh-accounts").addEventListener("click", () => loadDashboard({ quiet: true }));
 document.querySelector("#refresh-transfer").addEventListener("click", () => loadDashboard({ quiet: true }));
 document.querySelector("#refresh-activity").addEventListener("click", loadActivity);
-document.querySelector("#refresh-admin").addEventListener("click", () => {
-  void loadDashboard({ quiet: true });
-  void loadAdminLogs();
-});
+document.querySelector("#refresh-admin").addEventListener("click", () => loadDashboard());
 document.querySelector("#refresh-logs").addEventListener("click", loadAdminLogs);
+elements.refreshAdminUsers.addEventListener("click", loadAdminUsers);
+elements.adminUserFilter.addEventListener("input", renderAdminUsers);
+function refreshVisibleDirectory() {
+  if (document.visibilityState === "visible") void loadAdminUsers();
+}
+window.addEventListener("focus", refreshVisibleDirectory);
+document.addEventListener("visibilitychange", refreshVisibleDirectory);
+setInterval(refreshVisibleDirectory, 15_000);
 document.querySelector("#resume-transfer").addEventListener("click", () => {
   if (state.unconfirmedTransfer) openTransferReview(state.unconfirmedTransfer);
 });

@@ -484,8 +484,10 @@ func (api *API) writeError(w http.ResponseWriter, err error) {
 		writeAPIError(w, http.StatusUnauthorized, "authentication_required", err.Error())
 	case errors.Is(err, ErrForbidden):
 		writeAPIError(w, http.StatusForbidden, "forbidden", err.Error())
-	case errors.Is(err, ErrInvalidUsername), errors.Is(err, ErrInvalidPassword), errors.Is(err, ErrWeakPassword):
-		writeAPIError(w, http.StatusBadRequest, "invalid_credentials", err.Error())
+	case errors.Is(err, ErrInvalidUsername):
+		writeAPIError(w, http.StatusBadRequest, "invalid_username", err.Error())
+	case errors.Is(err, ErrInvalidPassword), errors.Is(err, ErrPasswordWhitespace), errors.Is(err, ErrWeakPassword):
+		writeAPIError(w, http.StatusBadRequest, "invalid_password", err.Error())
 	case errors.Is(err, ErrUsernameTaken):
 		writeAPIError(w, http.StatusConflict, "username_taken", err.Error())
 	case errors.Is(err, ErrInvalidOwner), errors.Is(err, ErrInvalidAmount), errors.Is(err, ErrSameAccount), errors.Is(err, ErrSelfRecipient):
@@ -564,7 +566,7 @@ func writeJSONDecodeError(w http.ResponseWriter, err error) {
 	}
 	var maxBytesError *http.MaxBytesError
 	if errors.As(err, &maxBytesError) {
-		writeAPIError(w, http.StatusRequestEntityTooLarge, "request_too_large", "request body must not exceed 1 MB")
+		writeAPIError(w, http.StatusRequestEntityTooLarge, "request_too_large", "Request body is too large.")
 		return
 	}
 	writeAPIError(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -595,6 +597,8 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			w.Header().Set("Cache-Control", "no-store")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache")
 		}
 		next.ServeHTTP(w, r)
 	})

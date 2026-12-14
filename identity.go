@@ -35,7 +35,7 @@ func (user User) IsAdmin() bool {
 }
 
 type IdentityRepository interface {
-	CreateUser(ctx context.Context, username, usernameKey, passwordHash string, role Role) (User, error)
+	RegisterUser(ctx context.Context, username, usernameKey, passwordHash, tokenHash string, expiresAt time.Time) (User, error)
 	GetUserByUsernameKey(ctx context.Context, usernameKey string) (User, string, error)
 	UpsertAdmin(ctx context.Context, username, usernameKey, passwordHash string) (User, error)
 	CreateSession(ctx context.Context, tokenHash string, userID int64, expiresAt time.Time) error

@@ -5,7 +5,30 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 )
+
+func TestPostgresRegistrationRollsBackWhenSessionInsertFails(t *testing.T) {
+	repo := NewPostgresIdentityRepository(newPostgresIntegrationRepository(t).pool)
+	ctx := context.Background()
+	token := tokenDigest("registration-fixture-token")
+	now := time.Now()
+	expiresAt := now.Add(time.Hour)
+	created, err := repo.RegisterUser(ctx, "One", "one", dummyPasswordHash, token, expiresAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = repo.RegisterUser(ctx, "Two", "two", dummyPasswordHash, token, expiresAt)
+	if !errors.Is(err, errSessionTokenConflict) {
+		t.Fatalf("expected session conflict, got %v", err)
+	}
+	if _, _, err := repo.GetUserByUsernameKey(ctx, "two"); !errors.Is(err, ErrUserNotFound) {
+		t.Fatalf("expected user creation to roll back, got %v", err)
+	}
+	if user, err := repo.GetUserBySession(ctx, token, now); err != nil || user.ID != created.ID {
+		t.Fatalf("original session was affected: user=%+v error=%v", user, err)
+	}
+}
 
 func TestPostgresIdentityOwnershipAndAdminDeletion(t *testing.T) {
 	accountRepository := newPostgresIntegrationRepository(t)
